@@ -1,2544 +1,924 @@
---========================================
--- HKG OFFICIAL | VERSION 2
--- WINDUI | PURPLE & BLACK THEME FOR DELTA
---========================================
-
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local Lighting = game:GetService("Lighting")
-local Stats = game:GetService("Stats")
-local HttpService = game:GetService("HttpService")
-local CoreGui = game:GetService("CoreGui")
-local UserInputService = game:GetService("UserInputService")
-
-local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
-
-local LOGO_ASSET_ID = "rbxassetid://87203593621460"
-local PLAYER_THUMB_URL = string.format(
-	"rbxthumb://type=AvatarBust&id=%d&w=420&h=420",
-	LocalPlayer.UserId
-)
-
-local function loadWindUI()
-	local ok, source = pcall(function()
-		return game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua")
-	end)
-	if not ok or not source or #source < 100 then
-		warn("[HKG] Không thể tải WindUI.")
-		return nil
-	end
-	local fn, compileErr = loadstring(source)
-	if not fn then
-		warn("[HKG] Lỗi biên dịch WindUI: " .. tostring(compileErr))
-		return nil
-	end
-	return fn()
+-- ============================================================================
+-- FULL PRO AUTO FARM ENGINE + INTEGRATED FAST ATTACK
+-- (ALL SEAS, DYNAMIC MAX LEVEL, MULTI-STAGE NPC, SMART STATE MACHINE,
+--  RESPAWN WAIT, FIXED ~8 STUDS OVERHEAD LOCK, INTEGRATED FAST ATTACK)
+-- ============================================================================
+do
+  local Players = game:GetService("Players")
+  local Workspace = game:GetService("Workspace")
+  local ReplicatedStorage = game:GetService("ReplicatedStorage")
+  local RunService = game:GetService("RunService")
+  local LocalPlayer = Players.LocalPlayer
+
+  -- Cấu hình cố định trên đầu mục tiêu ~8 stud (chống rung/nhấp nhô)
+  local OVERHEAD_OFFSET_STUDS = 8
+  local HOLD_DEADZONE_STUDS = 2.6
+  local MOB_SHIFT_THRESHOLD_STUDS = 4.2
+  local STUCK_CHECK_INTERVAL = 2.5
+  local STUCK_MIN_MOVE_STUDS = 4.0
+
+  -- Cấu hình Fast Attack tích hợp
+  local FastAttackConfig = ScriptStorage.FastAttackConfig or {
+    Enabled = true,
+    Range = 100,
+    Interval = 0.02,
+    MaxTargets = 12,
+    UseExternalIfPresent = false
+  }
+  ScriptStorage.FastAttackConfig = FastAttackConfig
+
+  local FarmEngine = ScriptStorage.FarmEngine or {
+    Enabled = true,
+    State = "INIT_CHECK",
+    Plan = nil,
+    LockedMob = nil,
+    LockedOverheadPos = nil,
+    LastMobAnchorPos = nil,
+    WaitAnchorCFrame = nil,
+    LastStartQuestAt = 0,
+    LastAbandonAt = 0,
+    LastNpcAttemptAt = 0,
+    NpcFailCount = 0,
+    LastStuckSampleAt = 0,
+    LastStuckSamplePos = nil,
+    LastEquipAt = 0,
+    PreferredWeaponType = nil,
+    Stats = {
+      QuestsStarted = 0,
+      QuestsCompletedOrSwapped = 0,
+      MobsDefeated = 0
+    }
+  }
+  ScriptStorage.FarmEngine = FarmEngine
+
+  -- Dọn thread & listener cũ của lần chạy trước
+  if genv2 and genv2.__KsHubFullFarmEngineThread then
+    pcall(task.cancel, genv2.__KsHubFullFarmEngineThread)
+  end
+  if genv2 and genv2.__KsHubFastAttackConn then
+    pcall(function() genv2.__KsHubFastAttackConn:Disconnect() end)
+    genv2.__KsHubFastAttackConn = nil
+  end
+  if genv2 and genv2.__KsHubCharAddedConn then
+    pcall(function() genv2.__KsHubCharAddedConn:Disconnect() end)
+    genv2.__KsHubCharAddedConn = nil
+  end
+
+  -- Đảm bảo HasAliveMobNearAnchor luôn khả dụng cho CombatController
+  if type(CombatController.HasAliveMobNearAnchor) ~= "function" then
+    CombatController.HasAliveMobNearAnchor = function(mobName, anchorCf, radius)
+      if not anchorCf then return false end
+      local limit = radius or (CombatController.GRAB_DISTANCE or 350)
+      local enemies = Workspace:FindFirstChild("Enemies")
+      if not enemies then return false end
+      for _, mob in ipairs(enemies:GetChildren()) do
+        if mob.Name == mobName and not mob:FindFirstChild("Ignored") then
+          local _, hrp = CombatController.GetAliveMob(mob)
+          if hrp and (hrp.Position - anchorCf.Position).Magnitude <= limit then
+            return true
+          end
+        end
+      end
+      return false
+    end
+  end
+
+  -- Đảm bảo TweenController.Create hoạt động ổn định qua CreateDirect nếu cần
+  if type(TweenController.Create) ~= "function" and type(TweenController.CreateDirect) == "function" then
+    TweenController.Create = function(target, bypassSpecial, stopWhenDone)
+      return TweenController.CreateDirect(target, bypassSpecial, stopWhenDone)
+    end
+  end
+
+  -- Cập nhật MaxLevel động nếu game/module có cung cấp để luôn theo kịp bản cập nhật mới
+  local function getDynamicMaxLevel()
+    local currentMax = tonumber(MaxLevel) or 2800
+    pcall(function()
+      local statsMod = ReplicatedStorage:FindFirstChild("Stats") or ReplicatedStorage:FindFirstChild("LevelCap")
+      if statsMod and statsMod:IsA("ModuleScript") then
+        local m = require(statsMod)
+        if type(m) == "table" and tonumber(m.MaxLevel) then
+          currentMax = math.max(currentMax, tonumber(m.MaxLevel))
+        end
+      end
+    end)
+    MaxLevel = currentMax
+    return currentMax
+  end
+
+  local function getCurrentLevel()
+    local lv = 0
+    if type(GetLiveLevel) == "function" then
+      lv = tonumber(GetLiveLevel()) or 0
+    end
+    if lv <= 0 and LocalPlayer:FindFirstChild("Data") and LocalPlayer.Data:FindFirstChild("Level") then
+      lv = tonumber(LocalPlayer.Data.Level.Value) or 0
+    end
+    if lv <= 0 and ScriptStorage.PlayerData and tonumber(ScriptStorage.PlayerData.Level) then
+      lv = tonumber(ScriptStorage.PlayerData.Level) or 0
+    end
+    return math.clamp(math.max(1, lv), 1, getDynamicMaxLevel())
+  end
+
+  -- Chuẩn hóa chuỗi tên quái / nhiệm vụ để so sánh chính xác
+  local function normalizeLabel(raw)
+    local s = tostring(raw or "")
+    s = s:gsub("<[^>]+>", "")
+    s = s:gsub("%s*%b()", "")
+    s = s:gsub("Military%s+", "Mil. ")
+    s = s:gsub("%s+", " ")
+    s = s:gsub("^%s*(.-)%s*$", "%1")
+    return s:lower()
+  end
+
+  -- Kiểm tra quest có thuộc dải level của Sea hiện tại không
+  local function isLevelInSeaRange(reqLevel, seaIdx)
+    local req = tonumber(reqLevel) or 0
+    if seaIdx == 1 then
+      return req < 700
+    elseif seaIdx == 2 then
+      return (req >= 700) and (req < 1500)
+    elseif seaIdx == 3 then
+      return req >= 1500
+    end
+    return true
+  end
+
+  -- Trích xuất CFrame an toàn từ Instance (Model / BasePart)
+  local function extractInstanceCFrame(inst)
+    if typeof(inst) ~= "Instance" then return nil end
+    local ok, cf = pcall(function()
+      if inst:IsA("BasePart") then
+        return inst.CFrame
+      elseif inst:IsA("Model") then
+        return inst:GetPivot()
+          or (inst.PrimaryPart and inst.PrimaryPart.CFrame)
+          or (inst:FindFirstChild("HumanoidRootPart") and inst.HumanoidRootPart.CFrame)
+      end
+      return nil
+    end)
+    return ok and cf or nil
+  end
+
+  -- Sao chép chuỗi quest an toàn và bỏ chặng boss cuối (Task[mob] == 1) khi farm level thường
+  local function getFarmableQuestChain(rawChain)
+    if type(rawChain) ~= "table" or #rawChain == 0 then
+      return nil
+    end
+    local lastStage = rawChain[#rawChain]
+    if lastStage and type(lastStage.Task) == "table" then
+      for _, reqCount in pairs(lastStage.Task) do
+        if tonumber(reqCount) == 1 and #rawChain > 1 then
+          local trimmed = {}
+          for i = 1, #rawChain - 1 do
+            trimmed[i] = rawChain[i]
+          end
+          return trimmed
+        end
+      end
+    end
+    return rawChain
+  end
+
+  -- Tìm vị trí NPC giao nhiệm vụ cho mọi Sea & mọi stage của NPC đó
+  local function resolveNpcCFrame(questId, stageInfo, mobName, excludeFailedPos)
+    local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local refPos = hrp and hrp.Position or Vector3.new(0, 0, 0)
+    local reqLv = stageInfo and tonumber(stageInfo.LevelReq) or nil
+
+    local function isExcluded(cf)
+      if not excludeFailedPos or not cf then return false end
+      return (cf.Position - excludeFailedPos).Magnitude < 12
+    end
+
+    if questNameOverrides and questNameOverrides[questId] then
+      local overrideName = tostring(questNameOverrides[questId])
+      if type(matchQuestTitle) == "function" then
+        local cf = matchQuestTitle(overrideName, nil, reqLv)
+        if cf and not isExcluded(cf) then return cf end
+      end
+      if submergedNpcFallbacks and submergedNpcFallbacks[overrideName] then
+        local cf = submergedNpcFallbacks[overrideName]
+        if not isExcluded(cf) then return cf end
+      end
+    end
+
+    local okGuide, guideMod = pcall(function()
+      return require(ReplicatedStorage:WaitForChild("GuideModule", 3))
+    end)
+    local npcList = okGuide and guideMod and guideMod.Data and guideMod.Data.NPCList
+    if type(npcList) == "table" and reqLv then
+      local bestCf, bestDist = nil, math.huge
+      for inst, info in pairs(npcList) do
+        if typeof(inst) == "Instance" and type(info) == "table" and type(info.Levels) == "table" then
+          if table.find(info.Levels, reqLv) then
+            local cf = extractInstanceCFrame(inst)
+            if cf and not isExcluded(cf) then
+              local d = (cf.Position - refPos).Magnitude
+              if d < bestDist then
+                bestDist = d
+                bestCf = cf
+              end
+            end
+          end
+        end
+      end
+      if bestCf then return bestCf end
+    end
+
+    local key1 = tostring(questId or "")
+      :gsub("SideQuest", "")
+      :gsub("Quest", "")
+      :gsub("(%d+)", " %1")
+      :lower()
+      :gsub("^%s*(.-)%s*$", "%1")
+    local key2 = normalizeLabel(mobName)
+
+    local bestFolderCf, bestFolderRank = nil, 99
+    for _, folder in ipairs({Workspace:FindFirstChild("NPCs"), ReplicatedStorage:FindFirstChild("NPCs")}) do
+      if folder then
+        for _, child in ipairs(folder:GetChildren()) do
+          local cname = child.Name:lower()
+          if cname:find("quest", 1, true) or cname:find("giver", 1, true) then
+            local rank = nil
+            if key1 ~= "" and cname:find(key1, 1, true) then
+              rank = 1
+            elseif key2 ~= "" and cname:find(key2, 1, true) then
+              rank = 2
+            end
+            if rank and rank < bestFolderRank then
+              local cf = extractInstanceCFrame(child)
+              if cf and not isExcluded(cf) then
+                bestFolderRank = rank
+                bestFolderCf = cf
+              end
+            end
+          end
+        end
+      end
+    end
+    if bestFolderCf then return bestFolderCf end
+
+    if mobName and ScriptStorage.MobRegions and ScriptStorage.MobRegions[mobName] and ScriptStorage.MobRegions[mobName][1] then
+      local entry = ScriptStorage.MobRegions[mobName][1]
+      local cf = (typeof(entry) == "CFrame" and entry) or CFrame.new(entry)
+      if not isExcluded(cf) then return cf end
+    end
+
+    local enemySpawns = Workspace:FindFirstChild("_WorldOrigin") and Workspace._WorldOrigin:FindFirstChild("EnemySpawns")
+    if enemySpawns and mobName then
+      local sp = enemySpawns:FindFirstChild(mobName)
+      if sp and sp:IsA("BasePart") then
+        local cf = sp.CFrame + Vector3.new(0, 35, 0)
+        if not isExcluded(cf) then return cf end
+      end
+    end
+
+    return nil
+  end
+
+  -- Chọn nhiệm vụ tối ưu nhất cho level hiện tại trên mọi Sea
+  local function buildQuestPlan(level, excludeFailedPos)
+    local quests = QuestController and QuestController.Quests
+    if type(quests) ~= "table" then return nil end
+
+    local teamName = (LocalPlayer.Team and LocalPlayer.Team.Name)
+      or ((Config.Team == "Marines") and "Marines" or "Pirates")
+    local starterMobHint = (level < 10) and ((teamName == "Marines") and "trainee" or "bandit") or nil
+
+    local function matchesStarter(chain)
+      if not starterMobHint then return true end
+      local tasks = chain[1] and chain[1].Task
+      if type(tasks) ~= "table" then return false end
+      for mobKey in pairs(tasks) do
+        if tostring(mobKey):lower():find(starterMobHint, 1, true) then
+          return true
+        end
+      end
+      return false
+    end
+
+    local function findBestChain(enforceSea)
+      local bestReq = -1
+      local bestId = nil
+      local bestChain = nil
+
+      for qId, rawChain in pairs(quests) do
+        local isBlocked = QuestController.BlacklistedQuestIds and QuestController.BlacklistedQuestIds[qId]
+        local firstStage = type(rawChain) == "table" and rawChain[1]
+        local req = firstStage and tonumber(firstStage.LevelReq) or nil
+
+        if not isBlocked and firstStage and req and (req <= level) then
+          local seaValid = (not enforceSea) or isLevelInSeaRange(req, SeaIndex)
+          if seaValid and (req > bestReq) and matchesStarter(rawChain) then
+            local cleanChain = getFarmableQuestChain(rawChain)
+            if cleanChain then
+              bestReq = req
+              bestId = qId
+              bestChain = cleanChain
+            end
+          end
+        end
+      end
+
+      return bestId, bestChain
+    end
+
+    local chosenId, chosenChain = findBestChain(true)
+    local outOfSeaRange = false
+    if not chosenId then
+      chosenId, chosenChain = findBestChain(false)
+      outOfSeaRange = (chosenId ~= nil)
+    end
+    if not chosenId or not chosenChain then
+      return nil
+    end
+
+    local chosenStageIdx = 1
+    for idx, stage in ipairs(chosenChain) do
+      local sReq = tonumber(stage and stage.LevelReq) or 0
+      if sReq <= level then
+        chosenStageIdx = idx
+      end
+    end
+
+    local stageObj = chosenChain[chosenStageIdx] or chosenChain[#chosenChain]
+    local targetMob = nil
+    local requiredKills = 1
+    if stageObj and type(stageObj.Task) == "table" then
+      for mobName, killCount in pairs(stageObj.Task) do
+        targetMob = tostring(mobName)
+        requiredKills = tonumber(killCount) or 1
+        break
+      end
+    end
+    if not targetMob then return nil end
+
+    local npcCf = resolveNpcCFrame(chosenId, stageObj, targetMob, excludeFailedPos)
+    return {
+      QuestId = chosenId,
+      StageIndex = chosenStageIdx,
+      TotalStages = #chosenChain,
+      QuestTitle = tostring(stageObj.Name or chosenId),
+      LevelReq = tonumber(stageObj.LevelReq) or 0,
+      MobName = targetMob,
+      RequiredKills = requiredKills,
+      NpcCFrame = npcCf,
+      OutOfSeaRange = outOfSeaRange
+    }
+  end
+
+  -- Kiểm tra quest hiện tại trên HUD đã đạt đủ chỉ tiêu chưa
+  local function isClaimedQuestDone()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if not pg then return false end
+
+    local tracked = pg:FindFirstChild("TrackedQuestFrame")
+    local tFrame = tracked and tracked:FindFirstChild("Frame")
+    local prog = tFrame and tFrame:FindFirstChild("progress")
+    if prog and type(prog.Text) == "string" then
+      local cur, req = prog.Text:match("^(%d+)%s*/%s*(%d+)$")
+      if cur and req and (tonumber(cur) >= tonumber(req)) then
+        return true
+      end
+    end
+
+    local main = pg:FindFirstChild("Main")
+    local qPanel = main and main:FindFirstChild("Quest")
+    if qPanel and qPanel.Visible then
+      for _, lbl in ipairs(qPanel:GetDescendants()) do
+        if lbl:IsA("TextLabel") and type(lbl.Text) == "string" then
+          local cur, req = lbl.Text:match("%((%d+)%s*/%s*(%d+)%)")
+          if cur and req and (tonumber(cur) >= tonumber(req)) then
+            return true
+          end
+        end
+      end
+    end
+
+    return false
+  end
+
+  local function readActiveQuestTitle()
+    if type(QuestController.GetCurrentClaimQuest) == "function" then
+      local ok, title = pcall(QuestController.GetCurrentClaimQuest)
+      if ok and title and tostring(title) ~= "" then
+        return tostring(title)
+      end
+    end
+    return nil
+  end
+
+  -- Tìm đúng quái mục tiêu đang sống trong Workspace.Enemies
+  local function findExactAliveMob(mobName)
+    local enemies = Workspace:FindFirstChild("Enemies")
+    if not enemies then return nil end
+
+    local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local myPos = hrp and hrp.Position or Vector3.new(0, 0, 0)
+    local wantNorm = normalizeLabel(mobName)
+
+    local locked = FarmEngine.LockedMob
+    if locked and locked.Parent == enemies and not locked:FindFirstChild("Ignored") then
+      if normalizeLabel(locked.Name) == wantNorm then
+        local hum, root = CombatController.GetAliveMob(locked)
+        if hum and root and hum.Health > 0 then
+          return locked, hum, root
+        end
+      end
+    end
+
+    local chosenMob, chosenHum, chosenRoot = nil, nil, nil
+    local bestDist = math.huge
+
+    for _, candidate in ipairs(enemies:GetChildren()) do
+      if not candidate:FindFirstChild("Ignored") and normalizeLabel(candidate.Name) == wantNorm then
+        local hum, root = CombatController.GetAliveMob(candidate)
+        if hum and root and hum.Health > 0 then
+          local d = (root.Position - myPos).Magnitude
+          if d < bestDist then
+            bestDist = d
+            chosenMob, chosenHum, chosenRoot = candidate, hum, root
+          end
+        end
+      end
+    end
+
+    if FarmEngine.LockedMob and FarmEngine.LockedMob ~= chosenMob then
+      FarmEngine.LockedOverheadPos = nil
+      FarmEngine.LastMobAnchorPos = nil
+    end
+    FarmEngine.LockedMob = chosenMob
+    return chosenMob, chosenHum, chosenRoot
+  end
+
+  -- Tính CFrame cố định trên đầu mục tiêu ~8 stud
+  local function computeLockedOverheadCFrame(mobRoot)
+    if not mobRoot or not mobRoot.Parent then
+      FarmEngine.LockedOverheadPos = nil
+      FarmEngine.LastMobAnchorPos = nil
+      return nil
+    end
+
+    local mobPos = mobRoot.Position
+    local desiredPos = mobPos + Vector3.new(0, OVERHEAD_OFFSET_STUDS, 0)
+
+    if (not FarmEngine.LockedOverheadPos)
+      or (not FarmEngine.LastMobAnchorPos)
+      or ((mobPos - FarmEngine.LastMobAnchorPos).Magnitude > MOB_SHIFT_THRESHOLD_STUDS) then
+      FarmEngine.LockedOverheadPos = desiredPos
+      FarmEngine.LastMobAnchorPos = mobPos
+    end
+
+    return CFrame.lookAt(FarmEngine.LockedOverheadPos, mobPos)
+  end
+
+  -- Duy trì tư thế cố định trên đầu mục tiêu ~8 stud
+  local function lockOverheadPosition(hrp, mobRoot)
+    local targetCf = computeLockedOverheadCFrame(mobRoot)
+    if not hrp or not targetCf then return false end
+
+    local dist = (hrp.Position - targetCf.Position).Magnitude
+    if dist > HOLD_DEADZONE_STUDS then
+      TweenController.Hovering = false
+      TweenController.HoverCFrame = nil
+      TweenController.Create(targetCf)
+      return false
+    end
+
+    if TweenController.Playing then
+      TweenController.Playing = false
+    end
+    TweenController.Hovering = true
+    TweenController.HoverCFrame = targetCf
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.AssemblyAngularVelocity = Vector3.zero
+    hrp.CFrame = targetCf
+    return true
+  end
+
+  local function checkAndHandleStuck(hrp, goalPos)
+    if not hrp or not goalPos then return false end
+    local now = os.clock()
+    if (now - (FarmEngine.LastStuckSampleAt or 0)) < STUCK_CHECK_INTERVAL then
+      return false
+    end
+
+    local prevPos = FarmEngine.LastStuckSamplePos
+    FarmEngine.LastStuckSampleAt = now
+    FarmEngine.LastStuckSamplePos = hrp.Position
+
+    if prevPos then
+      local moved = (hrp.Position - prevPos).Magnitude
+      local distGoal = (goalPos - hrp.Position).Magnitude
+      if distGoal > 25 and moved < STUCK_MIN_MOVE_STUDS then
+        FarmEngine.NpcFailCount = (FarmEngine.NpcFailCount or 0) + 1
+        if type(TweenController.ClearGhost) == "function" then
+          pcall(TweenController.ClearGhost)
+        end
+        return true
+      end
+    end
+    return false
+  end
+
+  local function equipBestCombatTool()
+    local char = LocalPlayer.Character
+    local bp = LocalPlayer:FindFirstChild("Backpack")
+    if not char or not bp then return end
+    if (os.clock() - (FarmEngine.LastEquipAt or 0)) < 0.35 then return end
+
+    local equipped = char:FindFirstChildOfClass("Tool")
+    if equipped and table.find({"Melee", "Sword", "Blox Fruit", "Gun"}, equipped.ToolTip) then
+      return
+    end
+
+    local order = {"Melee", "Sword", "Blox Fruit", "Gun"}
+    for _, kind in ipairs(order) do
+      for _, item in ipairs(bp:GetChildren()) do
+        if item:IsA("Tool") and item.ToolTip == kind then
+          local hum = char:FindFirstChildOfClass("Humanoid")
+          if hum then
+            FarmEngine.LastEquipAt = os.clock()
+            pcall(function() hum:EquipTool(item) end)
+            return
+          end
+        end
+      end
+    end
+  end
+
+  local function gatherNearbyMobs(mobName, anchorCf)
+    if not CombatController or not CombatController.GRAB or not anchorCf then return end
+    local session = CombatController.GetBringSession(mobName)
+    if not session then return end
+
+    session.Anchor = anchorCf
+    CombatController.RefreshBringTargets(mobName, session)
+    local centerPos = anchorCf.Position
+
+    for _, mob in ipairs(session.Mobs or {}) do
+      local mHum, mRoot = CombatController.GetAliveMob(mob)
+      if mHum and mRoot and mHum.Health > 0 then
+        mob:SetAttribute("IsGrabbed", true)
+        mob:SetAttribute("OriginPosition", mob:GetAttribute("OriginPosition") or mRoot.CFrame)
+        CombatController.FreezeMob(mob, CFrame.new(centerPos))
+      end
+    end
+  end
+
+  -- ==========================================================================
+  -- FAST ATTACK SUBSYSTEM (HÒA HỢP VỚI FARMEngine & LOCKED MOB)
+  -- ==========================================================================
+  local FastAttackInternal = {
+    RegisterAttack = nil,
+    RegisterHit = nil,
+    LastAttackAt = 0
+  }
+
+  local function findFastAttackRemote(candidates)
+    local modules = ReplicatedStorage:FindFirstChild("Modules")
+    local netFolder = modules and modules:FindFirstChild("Net")
+    for _, name in ipairs(candidates) do
+      local remote = netFolder and netFolder:FindFirstChild(name)
+      if remote then
+        return remote
+      end
+    end
+    for _, descendant in ipairs(ReplicatedStorage:GetDescendants()) do
+      for _, name in ipairs(candidates) do
+        if descendant.Name == name and (descendant:IsA("RemoteEvent") or descendant:IsA("RemoteFunction")) then
+          return descendant
+        end
+      end
+    end
+    return nil
+  end
+
+  local function loadFastAttackRemotes()
+    FastAttackInternal.RegisterAttack = findFastAttackRemote({ "RE/RegisterAttack", "RegisterAttack" })
+    FastAttackInternal.RegisterHit = findFastAttackRemote({ "RE/RegisterHit", "RegisterHit" })
+  end
+  loadFastAttackRemotes()
+
+  local function collectFastAttackTargets(originRoot)
+    local targets = {}
+    local enemies = Workspace:FindFirstChild("Enemies")
+    if not enemies or not originRoot then return targets end
+
+    local maxRange = tonumber(FastAttackConfig.Range) or 100
+    local maxTargets = math.max(1, math.floor(tonumber(FastAttackConfig.MaxTargets) or 12))
+    local lockedMob = FarmEngine.LockedMob
+
+    -- Ưu tiên mục tiêu đang khóa nếu còn sống và trong tầm
+    if lockedMob and lockedMob.Parent == enemies and not lockedMob:FindFirstChild("Ignored") then
+      local lHum, lRoot = CombatController.GetAliveMob(lockedMob)
+      if lHum and lRoot and lHum.Health > 0 then
+        local d = (lRoot.Position - originRoot.Position).Magnitude
+        if d <= maxRange then
+          table.insert(targets, { Model = lockedMob, Part = lRoot, Dist = d })
+        end
+      end
+    end
+
+    for _, enemy in ipairs(enemies:GetChildren()) do
+      if enemy ~= lockedMob and not enemy:FindFirstChild("Ignored") then
+        local hum, root = CombatController.GetAliveMob(enemy)
+        if hum and root and hum.Health > 0 then
+          local dist = (root.Position - originRoot.Position).Magnitude
+          if dist <= maxRange then
+            table.insert(targets, { Model = enemy, Part = root, Dist = dist })
+          end
+        end
+      end
+    end
+
+    table.sort(targets, function(a, b)
+      if lockedMob then
+        if a.Model == lockedMob then return true end
+        if b.Model == lockedMob then return false end
+      end
+      return a.Dist < b.Dist
+    end)
+
+    while #targets > maxTargets do
+      table.remove(targets)
+    end
+
+    return targets
+  end
+
+  local function fireFastAttackRemotes(targetList)
+    if #targetList == 0 then return end
+    if not FastAttackInternal.RegisterAttack or not FastAttackInternal.RegisterHit then
+      loadFastAttackRemotes()
+      if not FastAttackInternal.RegisterAttack or not FastAttackInternal.RegisterHit then
+        return
+      end
+    end
+
+    local hitList = {}
+    for _, t in ipairs(targetList) do
+      table.insert(hitList, { t.Model, t.Part })
+    end
+    local primaryPart = targetList[1].Part
+
+    pcall(function()
+      if FastAttackInternal.RegisterAttack:IsA("RemoteEvent") then
+        FastAttackInternal.RegisterAttack:FireServer(0)
+      else
+        FastAttackInternal.RegisterAttack:InvokeServer(0)
+      end
+    end)
+
+    pcall(function()
+      if FastAttackInternal.RegisterHit:IsA("RemoteEvent") then
+        FastAttackInternal.RegisterHit:FireServer(primaryPart, hitList)
+      else
+        FastAttackInternal.RegisterHit:InvokeServer(primaryPart, hitList)
+      end
+    end)
+  end
+
+  local function stepFastAttack()
+    if not FarmEngine.Enabled or not FastAttackConfig.Enabled then
+      return
+    end
+    if FarmEngine.State ~= "ENGAGE_LOCK_8_STUDS" then
+      return
+    end
+
+    local interval = math.max(0.015, tonumber(FastAttackConfig.Interval) or 0.02)
+    local now = os.clock()
+    if (now - FastAttackInternal.LastAttackAt) < interval then
+      return
+    end
+
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not char or not hum or not root or hum.Health <= 0 then
+      return
+    end
+    if not char:FindFirstChildOfClass("Tool") then
+      return
+    end
+
+    local targets = collectFastAttackTargets(root)
+    if #targets == 0 then
+      return
+    end
+
+    FastAttackInternal.LastAttackAt = now
+
+    if FastAttackConfig.UseExternalIfPresent and type(FastAttack) == "table" and type(FastAttack.Attack) == "function" then
+      pcall(FastAttack.Attack)
+    end
+    fireFastAttackRemotes(targets)
+  end
+
+  genv2.__KsHubFastAttackConn = RunService.Heartbeat:Connect(function()
+    if (genv2.__KsHubRunId ~= currentRunId) or _G.Stop then
+      if genv2.__KsHubFastAttackConn then
+        genv2.__KsHubFastAttackConn:Disconnect()
+        genv2.__KsHubFastAttackConn = nil
+      end
+      return
+    end
+    stepFastAttack()
+  end)
+
+  genv2.__KsHubCharAddedConn = LocalPlayer.CharacterAdded:Connect(function()
+    task.wait(1)
+    if (genv2.__KsHubRunId == currentRunId) and not _G.Stop then
+      loadFastAttackRemotes()
+    end
+  end)
+
+  -- Xử lý nhận / đổi / nhận lại quest khi hoàn thành hoặc lệch quest
+  local function handleQuestWorkflow(plan, hrp)
+    if isClaimedQuestDone() then
+      if (os.clock() - (FarmEngine.LastAbandonAt or 0)) >= 0.7 then
+        FarmEngine.LastAbandonAt = os.clock()
+        FarmEngine.Stats.QuestsCompletedOrSwapped += 1
+        pcall(function()
+          if type(QuestController.AbandonQuest) == "function" then
+            QuestController.AbandonQuest()
+          end
+        end)
+        task.wait(0.2)
+      end
+    end
+
+    local activeTitle = readActiveQuestTitle()
+    if activeTitle and activeTitle ~= "" then
+      local aNorm = normalizeLabel(activeTitle)
+      local qNorm = normalizeLabel(plan.QuestTitle)
+      local mNorm = normalizeLabel(plan.MobName)
+
+      if aNorm:find(qNorm, 1, true) or qNorm:find(aNorm, 1, true) or aNorm:find(mNorm, 1, true) then
+        FarmEngine.NpcFailCount = 0
+        return true
+      end
+
+      if (os.clock() - (FarmEngine.LastAbandonAt or 0)) >= 0.8 then
+        FarmEngine.LastAbandonAt = os.clock()
+        pcall(function()
+          if type(QuestController.AbandonQuest) == "function" then
+            QuestController.AbandonQuest()
+          end
+        end)
+        task.wait(0.2)
+      end
+    end
+
+    if not plan.NpcCFrame then
+      SetTask("MainTask", "Quest NPC Not Found • " .. tostring(plan.QuestTitle))
+      return false
+    end
+
+    local distNpc = (hrp.Position - plan.NpcCFrame.Position).Magnitude
+    if distNpc > 11 then
+      FarmEngine.State = "TRAVEL_TO_NPC"
+      SetTask("MainTask", "Tweening to NPC • " .. plan.QuestTitle .. " (Lv." .. tostring(plan.LevelReq) .. ")")
+      TweenController.Create(plan.NpcCFrame)
+
+      if checkAndHandleStuck(hrp, plan.NpcCFrame.Position) and FarmEngine.NpcFailCount >= 2 then
+        local altNpc = resolveNpcCFrame(plan.QuestId, {LevelReq = plan.LevelReq}, plan.MobName, plan.NpcCFrame)
+        if altNpc then
+          plan.NpcCFrame = altNpc
+          FarmEngine.NpcFailCount = 0
+        end
+      end
+      return false
+    end
+
+    TweenController.Playing = false
+    if (os.clock() - (FarmEngine.LastStartQuestAt or 0)) >= 0.75 then
+      FarmEngine.LastStartQuestAt = os.clock()
+      SetTask("MainTask", "Starting Quest • " .. plan.QuestTitle .. " [Stage " .. tostring(plan.StageIndex) .. "]")
+      pcall(function()
+        QuestController.StartQuest(plan.QuestId, plan.StageIndex)
+      end)
+      FarmEngine.Stats.QuestsStarted += 1
+      task.wait(0.2)
+    end
+
+    local confirmedTitle = readActiveQuestTitle()
+    return confirmedTitle ~= nil and confirmedTitle ~= ""
+  end
+
+  -- Một bước chạy hoàn chỉnh theo máy trạng thái
+  local function stepFarmEngine()
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+
+    if not char or not hum or not hrp or hum.Health <= 0 then
+      FarmEngine.State = "INIT_CHECK"
+      FarmEngine.LockedMob = nil
+      FarmEngine.LockedOverheadPos = nil
+      FarmEngine.LastMobAnchorPos = nil
+      SetTask("MainTask", "Waiting Character Spawn...")
+      return
+    end
+
+    local level = getCurrentLevel()
+    local plan = buildQuestPlan(level, nil)
+    if not plan then
+      FarmEngine.State = "IDLE_NO_QUEST"
+      SetTask("MainTask", "No Eligible Quest (Lv." .. tostring(level) .. " • Sea " .. tostring(SeaIndex) .. ")")
+      return
+    end
+
+    if FarmEngine.Plan
+      and (FarmEngine.Plan.MobName ~= plan.MobName or FarmEngine.Plan.StageIndex ~= plan.StageIndex) then
+      FarmEngine.LockedMob = nil
+      FarmEngine.LockedOverheadPos = nil
+      FarmEngine.LastMobAnchorPos = nil
+      FarmEngine.WaitAnchorCFrame = nil
+      FarmEngine.LastStuckSamplePos = nil
+    end
+    FarmEngine.Plan = plan
+
+    if ScriptStorage and ScriptStorage.Task then
+      ScriptStorage.Task.QuestDebug = string.format(
+        "Sea %d | Lv.%d/%d | %s [Stg %d/%d, Req %d] -> %s",
+        tonumber(SeaIndex) or 1,
+        level,
+        getDynamicMaxLevel(),
+        plan.QuestTitle,
+        plan.StageIndex,
+        plan.TotalStages,
+        plan.LevelReq,
+        plan.MobName
+      )
+    end
+
+    FarmEngine.State = "QUEST_AUDIT"
+    local questReady = handleQuestWorkflow(plan, hrp)
+    if not questReady then
+      return
+    end
+
+    local mobModel, mobHum, mobRoot = findExactAliveMob(plan.MobName)
+    if not mobModel or not mobRoot then
+      FarmEngine.State = "WAIT_MOB_RESPAWN"
+      FarmEngine.LockedMob = nil
+      FarmEngine.LockedOverheadPos = nil
+      FarmEngine.LastMobAnchorPos = nil
+
+      local waitBase = FarmEngine.WaitAnchorCFrame
+        or (type(CombatController.GetSpawnAnchor) == "function" and CombatController.GetSpawnAnchor(plan.MobName))
+        or (ScriptStorage.MobRegions and ScriptStorage.MobRegions[plan.MobName] and ScriptStorage.MobRegions[plan.MobName][1])
+        or plan.NpcCFrame
+
+      if waitBase then
+        local baseCf = (typeof(waitBase) == "CFrame" and waitBase) or CFrame.new(waitBase)
+        FarmEngine.WaitAnchorCFrame = baseCf
+        local waitCf = baseCf * CFrame.new(0, math.max(OVERHEAD_OFFSET_STUDS + 8, 16), 0)
+        local distWait = (hrp.Position - waitCf.Position).Magnitude
+
+        if distWait > 14 then
+          SetTask("MainTask", "Waiting Mob Respawn (" .. plan.MobName .. ") • Moving to Spawn")
+          TweenController.Create(waitCf)
+        else
+          TweenController.Playing = false
+          TweenController.Hovering = true
+          TweenController.HoverCFrame = waitCf
+          hrp.AssemblyLinearVelocity = Vector3.zero
+          hrp.AssemblyAngularVelocity = Vector3.zero
+          SetTask("MainTask", "Waiting Mob Respawn • " .. plan.MobName)
+        end
+      else
+        SetTask("MainTask", "Waiting Mob Respawn • " .. plan.MobName)
+      end
+      return
+    end
+
+    FarmEngine.State = "ENGAGE_LOCK_8_STUDS"
+    FarmEngine.WaitAnchorCFrame = CFrame.new(mobRoot.Position)
+
+    local inLockedSpot = lockOverheadPosition(hrp, mobRoot)
+    gatherNearbyMobs(plan.MobName, mobRoot.CFrame)
+    equipBestCombatTool()
+
+    if inLockedSpot then
+      SetTask("MainTask", "Locking ~8 Studs Overhead • " .. plan.MobName .. " (" .. plan.QuestTitle .. ")")
+    else
+      SetTask("MainTask", "Moving Overhead ~8 Studs • " .. plan.MobName .. " (" .. plan.QuestTitle .. ")")
+    end
+  end
+
+  genv2.__KsHubFullFarmEngineThread = task.spawn(function()
+    while (genv2.__KsHubRunId == currentRunId) and not _G.Stop do
+      if FarmEngine.Enabled then
+        local ok, err = pcall(stepFarmEngine)
+        if not ok and type(Report) == "function" then
+          Report("[FullFarmEngine Error] " .. tostring(err))
+        end
+      end
+      task.wait(0.1)
+    end
+  end)
 end
-
-local WindUI = loadWindUI()
-if not WindUI then return end
-
-local function getPlayerAvatar(userId, thumbType, thumbSize)
-	local ok, url = pcall(function()
-		return Players:GetUserThumbnailAsync(userId, thumbType, thumbSize)
-	end)
-	if ok and type(url) == "string" and url ~= "" then
-		return url
-	end
-	return string.format("rbxthumb://type=AvatarBust&id=%d&w=420&h=420", userId)
-end
-
---========================================
--- CẤU HÌNH CHỨC NĂNG & HỆ THỐNG
---========================================
-local combatConfig = {
-	enabled = false,
-	hideVoid = false,
-	autoNextTarget = true,
-	wallComboAnywhere = false,
-	distance = 5,
-	height = 1.5,
-	antiVoid = true,
-	mode = "behind",
-	targetMode = "random",
-	selected = {},
-	selectedUserIds = {},
-	orbitSpeed = 5
-}
-
-local walkspeedConfig = {
-	enabled = false,
-	speed = 16
-}
-
-local uiSettings = {
-	language = "vi", -- "vi" | "en"
-	theme = "purple", -- "purple" | "emerald" | "crimson" | "ocean"
-	scalePercent = 100, -- 80 .. 110 (mặc định 100 vừa chuẩn)
-	autoLoadConfig = true
-}
-
-local THEMES = {
-	purple = {
-		Name = "HKGPurpleBlack",
-		Accent = Color3.fromHex("8B5CF6"),
-		Primary = Color3.fromHex("A855F7"),
-		Secondary = Color3.fromHex("1E1433"),
-		Background = Color3.fromHex("0B0812"),
-		Surface = Color3.fromHex("140E21"),
-		Text = Color3.fromHex("F5F3FF"),
-		TextSecondary = Color3.fromHex("B7A8DF"),
-		Border = Color3.fromHex("5B21B6"),
-	},
-	emerald = {
-		Name = "HKGEmeraldDark",
-		Accent = Color3.fromHex("10B981"),
-		Primary = Color3.fromHex("34D399"),
-		Secondary = Color3.fromHex("0E2922"),
-		Background = Color3.fromHex("07120F"),
-		Surface = Color3.fromHex("0C1E19"),
-		Text = Color3.fromHex("ECFDF5"),
-		TextSecondary = Color3.fromHex("9EE0C8"),
-		Border = Color3.fromHex("047857"),
-	},
-	crimson = {
-		Name = "HKGCrimsonDark",
-		Accent = Color3.fromHex("F43F5E"),
-		Primary = Color3.fromHex("FB7185"),
-		Secondary = Color3.fromHex("2B1019"),
-		Background = Color3.fromHex("12070B"),
-		Surface = Color3.fromHex("1E0C13"),
-		Text = Color3.fromHex("FFF1F2"),
-		TextSecondary = Color3.fromHex("F0A6B3"),
-		Border = Color3.fromHex("BE123C"),
-	},
-	ocean = {
-		Name = "HKGOceanDark",
-		Accent = Color3.fromHex("0EA5E9"),
-		Primary = Color3.fromHex("38BDF8"),
-		Secondary = Color3.fromHex("0F2235"),
-		Background = Color3.fromHex("071019"),
-		Surface = Color3.fromHex("0C1B2A"),
-		Text = Color3.fromHex("F0F9FF"),
-		TextSecondary = Color3.fromHex("9BCBE8"),
-		Border = Color3.fromHex("0369A1"),
-	},
-}
-
-for _, themeSpec in pairs(THEMES) do
-	pcall(function()
-		if WindUI.AddTheme then
-			WindUI:AddTheme(themeSpec)
-		end
-	end)
-end
-
-local LOCALE = {
-	vi = {
-		windowTitle = "HKG Official",
-		windowAuthor = "Version 2",
-		tabInfo = "Thông tin (Info)",
-		tabCombat = "Tấn công (Attack)",
-		tabTechHelp = "Kỹ năng & Hỗ trợ (Tech & Help)",
-		tabMoveset = "Trang phục & Chiêu thức (Moveset)",
-		tabUtility = "Tiện ích (Utility)",
-		tabMisc = "Khác (Misc)",
-		tabSettings = "Cài đặt (Settings)",
-
-		secProfile = "Hồ sơ người chơi",
-		profileDesc = "ID: %d • Tuổi tài khoản: %d ngày • Gói: %s",
-		secStatusEnv = "Trạng thái & Môi trường",
-		statusReadyTitle = "Trạng thái: Sẵn sàng",
-		statusReadyDesc = "HKG Official V2 đang chạy ổn định trên Delta",
-		statusLiveTitle = "Trạng thái: Ổn định • %s",
-		statusLiveDesc = "FPS: %d • Ping: %d ms • %s",
-		dayPhase = "Ban ngày",
-		nightPhase = "Ban đêm",
-		shadowsOn = "Bóng đổ: Bật",
-		shadowsOff = "Bóng đổ: Tắt",
-		lightingLoadingTitle = "Ánh sáng & Thời gian: Đang cập nhật...",
-		lightingLoadingDesc = "Đang lấy thông số từ bản đồ...",
-		lightingLiveTitle = "Ánh sáng: Độ sáng %.1f • Giờ %.2f",
-		lightingLiveDesc = "Môi trường (%d, %d, %d) • Phơi sáng %.2f",
-		versionTitle = "Phiên bản",
-		versionDesc = "HKG Official • Version 2",
-
-		secCombat = "Tấn công",
-		attackToggle = "Attack",
-		attackDesc = "Bám mục tiêu, hỗ trợ tấn công và tự chuyển mục tiêu khi mục tiêu rời/hết máu",
-		wallComboToggle = "Wall combo anywhere",
-		wallComboDesc = "Kích hoạt Wall Combo ở mọi vị trí",
-		targetModeDropdown = "Chế độ chọn mục tiêu",
-		targetModeDesc = "Chọn cách lấy mục tiêu chiến đấu",
-		tmRandom = "Ngẫu nhiên",
-		tmNearest = "Gần nhất",
-		tmLock = "Khóa mục tiêu",
-		lockListDropdown = "Danh sách khóa mục tiêu",
-		lockListDesc = "Chọn một hoặc nhiều người chơi để khóa",
-		lockListEmpty = "Không có người chơi khác trong máy chủ",
-		attachModeDropdown = "Chế độ vị trí bám",
-		attachModeDesc = "Chọn kiểu bám vào mục tiêu",
-		amBehind = "Sau lưng",
-		amOrbit = "Xoay quanh",
-		amDown = "Bên dưới",
-		distanceSlider = "Khoảng cách",
-		distanceDesc = "Khoảng cách bám tính theo studs",
-		heightSlider = "Độ cao",
-		heightDesc = "Độ cao tương đối so với mục tiêu",
-		orbitSpeedSlider = "Tốc độ xoay",
-		orbitSpeedDesc = "Tốc độ quay quanh khi dùng chế độ Xoay quanh",
-
-		secTechHelp = "Kỹ năng & Hỗ trợ",
-		techHelpTitle = "Kỹ năng & Hỗ trợ",
-		techHelpPlaceholder = "Đang sẵn sàng cho các chức năng kỹ năng & hỗ trợ",
-		secMoveset = "Trang phục & Chiêu thức",
-		movesetTitle = "Trang phục & Chiêu thức",
-		movesetPlaceholder = "Đang sẵn sàng cho các chức năng trang phục & chiêu thức",
-		secMisc = "Khác",
-		miscTitle = "Khác",
-		miscPlaceholder = "Đang sẵn sàng cho các tiện ích mở rộng khác",
-
-		secUtility = "Tiện ích",
-		antiVoidToggle = "Anti Void",
-		antiVoidDesc = "Chống rơi vực và bảo vệ khỏi hố sâu",
-		hideVoidToggle = "Hide void",
-		hideVoidDesc = "Ẩn nhân vật xuống vùng sâu an toàn",
-		invisibleToggle = "Invisible",
-		invisibleDesc = "Làm mờ / tàng hình nhân vật",
-		walkspeedToggle = "Walkspeed",
-		walkspeedDesc = "Ghi đè tốc độ di chuyển của nhân vật",
-		walkspeedSlider = "Tốc độ di chuyển",
-		walkspeedSliderDesc = "Điều chỉnh giá trị Walkspeed (0 - 300)",
-
-		floatTogglePrefix = "Nút nổi: %s",
-		floatToggleDesc = "Hiển thị nút nổi bật/tắt kéo thả được cho %s",
-		onState = "BẬT",
-		offState = "TẮT",
-
-		secConfig = "Cấu hình lưu & tải",
-		autoLoadToggle = "Tự động tải cấu hình",
-		autoLoadDesc = "Tự khôi phục chức năng và thông số đã lưu khi mở",
-		saveConfigBtn = "Lưu cấu hình hiện tại",
-		saveConfigDesc = "Lưu toàn bộ công tắc, chế độ và thanh trượt",
-		loadConfigBtn = "Tải cấu hình đã lưu",
-		loadConfigDesc = "Áp dụng ngay cấu hình đã lưu trước đó",
-		resetConfigBtn = "Đặt lại mặc định",
-		resetConfigDesc = "Khôi phục toàn bộ cài đặt về ban đầu",
-
-		secAppearance = "Giao diện & Kích thước",
-		themeDropdown = "Màu sắc menu",
-		themeDesc = "Đổi bảng màu hiển thị của menu",
-		themePurple = "Tím & Đen",
-		themeEmerald = "Ngọc lục bảo",
-		themeCrimson = "Hồng ngọc",
-		themeOcean = "Xanh đại dương",
-		scaleSlider = "Độ to nhỏ menu (%)",
-		scaleDesc = "Chỉnh kích thước cửa sổ vừa chuẩn mặc định (80% - 110%)",
-
-		secLanguage = "Ngôn ngữ",
-		languageDropdown = "Ngôn ngữ giao diện",
-		languageDesc = "Chuyển đổi giữa Tiếng Việt và Tiếng Anh",
-		langVi = "Tiếng Việt",
-		langEn = "English",
-
-		notifySaved = "Đã lưu cấu hình thành công.",
-		notifyLoaded = "Đã tải cấu hình thành công.",
-		notifyNoConfig = "Chưa có cấu hình nào được lưu.",
-		notifyReset = "Đã đặt lại cấu hình mặc định.",
-		notifyLangVi = "Đã chuyển giao diện sang Tiếng Việt.",
-		notifyLangEn = "Switched interface language to English.",
-	},
-	en = {
-		windowTitle = "HKG Official",
-		windowAuthor = "Version 2",
-		tabInfo = "Info (Thông tin)",
-		tabCombat = "Attack (Tấn công)",
-		tabTechHelp = "Tech & Help (Kỹ năng & Hỗ trợ)",
-		tabMoveset = "Moveset (Trang phục & Chiêu thức)",
-		tabUtility = "Utility (Tiện ích)",
-		tabMisc = "Misc (Khác)",
-		tabSettings = "Settings (Cài đặt)",
-
-		secProfile = "Player Profile",
-		profileDesc = "ID: %d • Account Age: %d days • Membership: %s",
-		secStatusEnv = "Status & Environment",
-		statusReadyTitle = "Status: Ready",
-		statusReadyDesc = "HKG Official V2 is running smoothly on Delta",
-		statusLiveTitle = "Status: Stable • %s",
-		statusLiveDesc = "FPS: %d • Ping: %d ms • %s",
-		dayPhase = "Day",
-		nightPhase = "Night",
-		shadowsOn = "Shadows: On",
-		shadowsOff = "Shadows: Off",
-		lightingLoadingTitle = "Lighting & Time: Updating...",
-		lightingLoadingDesc = "Reading map environment data...",
-		lightingLiveTitle = "Lighting: Brightness %.1f • Time %.2f",
-		lightingLiveDesc = "Ambient (%d, %d, %d) • Exposure %.2f",
-		versionTitle = "Version",
-		versionDesc = "HKG Official • Version 2",
-
-		secCombat = "Attack",
-		attackToggle = "Attack",
-		attackDesc = "Follow target, assist attack, and auto-switch when target leaves/dies",
-		wallComboToggle = "Wall combo anywhere",
-		wallComboDesc = "Trigger Wall Combo from any position",
-		targetModeDropdown = "Target Mode",
-		targetModeDesc = "Select how combat targets are chosen",
-		tmRandom = "Random",
-		tmNearest = "Nearest",
-		tmLock = "Target Lock",
-		lockListDropdown = "Locked Targets List",
-		lockListDesc = "Select one or more players to lock",
-		lockListEmpty = "No other players in server",
-		attachModeDropdown = "Position Mode",
-		attachModeDesc = "Select how you attach to the target",
-		amBehind = "Behind",
-		amOrbit = "Orbit",
-		amDown = "Down",
-		distanceSlider = "Distance",
-		distanceDesc = "Attach distance in studs",
-		heightSlider = "Height",
-		heightDesc = "Height offset relative to target",
-		orbitSpeedSlider = "Orbit Speed",
-		orbitSpeedDesc = "Rotation speed when using Orbit mode",
-
-		secTechHelp = "Tech & Help",
-		techHelpTitle = "Tech & Help",
-		techHelpPlaceholder = "Ready for tech and help features",
-		secMoveset = "Moveset",
-		movesetTitle = "Moveset",
-		movesetPlaceholder = "Ready for moveset features",
-		secMisc = "Misc",
-		miscTitle = "Misc",
-		miscPlaceholder = "Ready for miscellaneous utilities",
-
-		secUtility = "Utility",
-		antiVoidToggle = "Anti Void",
-		antiVoidDesc = "Prevent falling into void and deep pits",
-		hideVoidToggle = "Hide void",
-		hideVoidDesc = "Hide character in a deep safe zone",
-		invisibleToggle = "Invisible",
-		invisibleDesc = "Make character transparent / invisible",
-		walkspeedToggle = "Walkspeed",
-		walkspeedDesc = "Override character movement speed",
-		walkspeedSlider = "Movement Speed",
-		walkspeedSliderDesc = "Adjust Walkspeed value (0 - 300)",
-
-		floatTogglePrefix = "Float Button: %s",
-		floatToggleDesc = "Show a draggable toggle button for %s",
-		onState = "ON",
-		offState = "OFF",
-
-		secConfig = "Config Save & Load",
-		autoLoadToggle = "Auto Load Config",
-		autoLoadDesc = "Automatically restore saved toggles and values on start",
-		saveConfigBtn = "Save Current Config",
-		saveConfigDesc = "Save all toggles, modes, and sliders",
-		loadConfigBtn = "Load Saved Config",
-		loadConfigDesc = "Apply previously saved configuration now",
-		resetConfigBtn = "Reset to Default",
-		resetConfigDesc = "Restore all settings to default values",
-
-		secAppearance = "Appearance & Size",
-		themeDropdown = "Menu Color Theme",
-		themeDesc = "Switch menu color palette",
-		themePurple = "Purple & Black",
-		themeEmerald = "Emerald Dark",
-		themeCrimson = "Crimson Dark",
-		themeOcean = "Ocean Dark",
-		scaleSlider = "Menu Size (%)",
-		scaleDesc = "Adjust standard window dimensions (80% - 110%)",
-
-		secLanguage = "Language",
-		languageDropdown = "Interface Language",
-		languageDesc = "Switch between Vietnamese and English",
-		langVi = "Tiếng Việt",
-		langEn = "English",
-
-		notifySaved = "Configuration saved.",
-		notifyLoaded = "Configuration loaded.",
-		notifyNoConfig = "No saved configuration found.",
-		notifyReset = "Settings reset to default.",
-		notifyLangVi = "Đã chuyển giao diện sang Tiếng Việt.",
-		notifyLangEn = "Switched interface language to English.",
-	}
-}
-
-local function L(key)
-	local langPack = LOCALE[uiSettings.language] or LOCALE.vi
-	return langPack[key] or LOCALE.vi[key] or key
-end
-
---========================================
--- KHỞI TẠO CỬA SỔ WINDUI
---========================================
-local BASE_WIDTH = 640
-local BASE_HEIGHT = 470
-local BASE_SIDEBAR = 196
-
-local Window = WindUI:CreateWindow({
-	Title = "HKG Official",
-	Icon = LOGO_ASSET_ID,
-	Author = L("windowAuthor"),
-	Folder = "HKG_Official_V2",
-	Theme = THEMES[uiSettings.theme].Name,
-	Transparent = true,
-	Resizable = true,
-	SideBarWidth = BASE_SIDEBAR,
-	Size = UDim2.fromOffset(BASE_WIDTH, BASE_HEIGHT),
-	HideSearchBar = true,
-	Acrylic = true,
-})
-
-local function notify(titleText, contentText)
-	pcall(function()
-		if WindUI.Notify then
-			WindUI:Notify({
-				Title = titleText,
-				Content = contentText,
-				Duration = 2.5,
-			})
-		end
-	end)
-end
-
---========================================
--- HỆ THỐNG NÚT NỔI MƯỢT MÀ (MOBILE + PC)
---========================================
-pcall(function()
-	if CoreGui:FindFirstChild("HKG_FloatingFeatureButtons_V2") then
-		CoreGui.HKG_FloatingFeatureButtons_V2:Destroy()
-	end
-end)
-
-local floatGui = Instance.new("ScreenGui")
-floatGui.Name = "HKG_FloatingFeatureButtons_V2"
-floatGui.ResetOnSpawn = false
-floatGui.IgnoreGuiInset = true
-floatGui.DisplayOrder = 120
-pcall(function() floatGui.Parent = CoreGui end)
-if not floatGui.Parent then
-	floatGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
-end
-
-local floatRegistry = {}
-local floatIndexCounter = 0
-
-local function getCurrentThemePalette()
-	local spec = THEMES[uiSettings.theme] or THEMES.purple
-	return {
-		bg = spec.Background,
-		surface = spec.Surface,
-		secondary = spec.Secondary,
-		accent = spec.Accent,
-		primary = spec.Primary,
-		text = spec.Text,
-		sub = spec.TextSecondary,
-		border = spec.Border,
-	}
-end
-
-local function clampFrameToViewport(frame)
-	local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize
-	if not vp or vp.X <= 0 or vp.Y <= 0 then return end
-	local w = frame.AbsoluteSize.X > 0 and frame.AbsoluteSize.X or 152
-	local h = frame.AbsoluteSize.Y > 0 and frame.AbsoluteSize.Y or 38
-	local maxX = math.max(8, vp.X - w - 8)
-	local maxY = math.max(8, vp.Y - h - 8)
-	local x = math.clamp(frame.Position.X.Offset, 8, maxX)
-	local y = math.clamp(frame.Position.Y.Offset, 8, maxY)
-	frame.Position = UDim2.fromOffset(x, y)
-end
-
-local function bindSmoothDragAndClick(frame, clickTarget, onTapCallback)
-	local activeInput = nil
-	local dragging = false
-	local movedBeyondThreshold = false
-	local dragStartPos = Vector2.zero
-	local frameStartOffset = Vector2.zero
-	local DRAG_THRESHOLD = 6
-
-	local function beginDrag(input)
-		if activeInput ~= nil then return end
-		if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then
-			return
-		end
-		activeInput = input
-		dragging = true
-		movedBeyondThreshold = false
-		dragStartPos = Vector2.new(input.Position.X, input.Position.Y)
-		frameStartOffset = Vector2.new(frame.Position.X.Offset, frame.Position.Y.Offset)
-	end
-
-	local function updateDrag(input)
-		if not dragging or input ~= activeInput then return end
-		local curPos = Vector2.new(input.Position.X, input.Position.Y)
-		local delta = curPos - dragStartPos
-		if delta.Magnitude >= DRAG_THRESHOLD then
-			movedBeyondThreshold = true
-		end
-		if movedBeyondThreshold then
-			frame.Position = UDim2.fromOffset(
-				frameStartOffset.X + delta.X,
-				frameStartOffset.Y + delta.Y
-			)
-		end
-	end
-
-	local function endDrag(input)
-		if input ~= activeInput then return end
-		local wasTap = dragging and (not movedBeyondThreshold)
-		activeInput = nil
-		dragging = false
-		if movedBeyondThreshold then
-			clampFrameToViewport(frame)
-		end
-		movedBeyondThreshold = false
-		if wasTap and type(onTapCallback) == "function" then
-			onTapCallback()
-		end
-	end
-
-	frame.InputBegan:Connect(beginDrag)
-	clickTarget.InputBegan:Connect(beginDrag)
-
-	UserInputService.InputChanged:Connect(function(input)
-		if input == activeInput and (
-			input.UserInputType == Enum.UserInputType.MouseMovement
-			or input.UserInputType == Enum.UserInputType.Touch
-		) then
-			updateDrag(input)
-		end
-	end)
-
-	UserInputService.InputEnded:Connect(function(input)
-		if input == activeInput then
-			endDrag(input)
-		end
-	end)
-end
-
-local function applyFloatingThemeStyle(entry)
-	if not entry or not entry.frame or not entry.frame.Parent then return end
-	local pal = getCurrentThemePalette()
-	local active = entry.getActive()
-
-	entry.frame.BackgroundColor3 = active and pal.secondary or pal.surface
-	entry.frame.BackgroundTransparency = active and 0.14 or 0.24
-	if entry.stroke then
-		entry.stroke.Color = active and pal.primary or pal.border
-		entry.stroke.Transparency = active and 0.15 or 0.35
-	end
-	if entry.badge then
-		entry.badge.BackgroundColor3 = active and pal.accent or pal.bg
-		entry.badge.BackgroundTransparency = active and 0.15 or 0.35
-		entry.badge.TextColor3 = active and Color3.fromRGB(255, 255, 255) or pal.sub
-	end
-	if entry.titleLabel then
-		entry.titleLabel.TextColor3 = active and pal.text or pal.sub
-	end
-end
-
-local function refreshFloatingEntryText(entry)
-	if not entry or not entry.frame or not entry.frame.Parent then return end
-	local active = entry.getActive()
-	local labelText = entry.getName()
-	if entry.titleLabel then
-		entry.titleLabel.Text = labelText
-	end
-	if entry.badge then
-		entry.badge.Text = active and L("onState") or L("offState")
-	end
-	applyFloatingThemeStyle(entry)
-end
-
-local function registerFloatingFeature(key, getNameFn, getActiveFn, setActiveFn)
-	floatIndexCounter += 1
-	local idx = floatIndexCounter
-
-	local frame = Instance.new("Frame")
-	frame.Name = "Float_" .. key
-	frame.Size = UDim2.fromOffset(152, 38)
-	frame.Position = UDim2.fromOffset(
-		24 + ((idx - 1) % 3) * 160,
-		110 + math.floor(((idx - 1) % 5) / 3) * 46
-	)
-	frame.Visible = false
-	frame.Active = true
-	frame.BorderSizePixel = 0
-	frame.Parent = floatGui
-
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, 10)
-	corner.Parent = frame
-
-	local uiStroke = Instance.new("UIStroke")
-	uiStroke.Thickness = 1.3
-	uiStroke.Parent = frame
-
-	local logoImg = Instance.new("ImageLabel")
-	logoImg.Size = UDim2.fromOffset(20, 20)
-	logoImg.Position = UDim2.fromOffset(8, 9)
-	logoImg.BackgroundTransparency = 1
-	logoImg.Image = LOGO_ASSET_ID
-	logoImg.ScaleType = Enum.ScaleType.Fit
-	logoImg.Parent = frame
-
-	local logoCorner = Instance.new("UICorner")
-	logoCorner.CornerRadius = UDim.new(0, 5)
-	logoCorner.Parent = logoImg
-
-	local titleLabel = Instance.new("TextLabel")
-	titleLabel.Size = UDim2.new(1, -72, 1, 0)
-	titleLabel.Position = UDim2.fromOffset(33, 0)
-	titleLabel.BackgroundTransparency = 1
-	titleLabel.Font = Enum.Font.GothamBold
-	titleLabel.TextSize = 10
-	titleLabel.TextXAlignment = Enum.TextXAlignment.Left
-	titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
-	titleLabel.Parent = frame
-
-	local badge = Instance.new("TextLabel")
-	badge.Size = UDim2.fromOffset(34, 22)
-	badge.Position = UDim2.new(1, -40, 0.5, -11)
-	badge.Font = Enum.Font.GothamBlack
-	badge.TextSize = 9
-	badge.BorderSizePixel = 0
-	badge.Parent = frame
-
-	local badgeCorner = Instance.new("UICorner")
-	badgeCorner.CornerRadius = UDim.new(0, 6)
-	badgeCorner.Parent = badge
-
-	local clickBtn = Instance.new("TextButton")
-	clickBtn.Size = UDim2.fromScale(1, 1)
-	clickBtn.BackgroundTransparency = 1
-	clickBtn.Text = ""
-	clickBtn.AutoButtonColor = false
-	clickBtn.Active = true
-	clickBtn.Parent = frame
-
-	local entry = {
-		key = key,
-		frame = frame,
-		stroke = uiStroke,
-		titleLabel = titleLabel,
-		badge = badge,
-		getName = getNameFn,
-		getActive = getActiveFn,
-		setActive = setActiveFn,
-		shown = false,
-	}
-
-	bindSmoothDragAndClick(frame, clickBtn, function()
-		local nextVal = not entry.getActive()
-		entry.setActive(nextVal)
-		refreshFloatingEntryText(entry)
-	end)
-
-	floatRegistry[key] = entry
-	refreshFloatingEntryText(entry)
-
-	return {
-		setVisible = function(vis)
-			entry.shown = (vis == true)
-			frame.Visible = entry.shown
-			if entry.shown then
-				clampFrameToViewport(frame)
-			end
-			refreshFloatingEntryText(entry)
-		end,
-		isVisible = function()
-			return entry.shown
-		end,
-		sync = function()
-			refreshFloatingEntryText(entry)
-		end,
-	}
-end
-
-local function refreshAllFloatingButtons()
-	for _, entry in pairs(floatRegistry) do
-		refreshFloatingEntryText(entry)
-	end
-end
-
---========================================
--- LƯU & TẢI CẤU HÌNH (CONFIG)
---========================================
-local CONFIG_FILE_PATH = "HKG_Official_V2/config_v2.json"
-local memoryConfigStore = nil
-local invisWanted = false
-
-local autoLoadToggle, saveConfigBtn, loadConfigBtn, resetConfigBtn
-local scaleSlider, themeDropdown, languageDropdown
-local attackToggle, wallComboToggle, targetModeDropdown, lockListDropdown, attachModeDropdown
-local distanceSlider, heightSlider, orbitSpeedSlider
-local antiVoidToggle, hideVoidToggle, invisibleToggle, walkspeedToggle, walkspeedSlider
-
-local function collectVisibleFloats()
-	local list = {}
-	for key, entry in pairs(floatRegistry) do
-		if entry.shown then
-			table.insert(list, key)
-		end
-	end
-	return list
-end
-
-local function buildConfigPayload()
-	local lockedIds = {}
-	for plr, isOn in pairs(combatConfig.selected) do
-		if isOn and typeof(plr) == "Instance" and plr:IsA("Player") then
-			table.insert(lockedIds, plr.UserId)
-		end
-	end
-	for _, uid in ipairs(combatConfig.selectedUserIds) do
-		if not table.find(lockedIds, uid) then
-			table.insert(lockedIds, uid)
-		end
-	end
-
-	return {
-		combat = {
-			enabled = combatConfig.enabled,
-			hideVoid = combatConfig.hideVoid,
-			autoNextTarget = combatConfig.autoNextTarget,
-			wallComboAnywhere = combatConfig.wallComboAnywhere,
-			distance = combatConfig.distance,
-			height = combatConfig.height,
-			antiVoid = combatConfig.antiVoid,
-			mode = combatConfig.mode,
-			targetMode = combatConfig.targetMode,
-			selectedUserIds = lockedIds,
-			orbitSpeed = combatConfig.orbitSpeed,
-		},
-		walkspeed = {
-			enabled = walkspeedConfig.enabled,
-			speed = walkspeedConfig.speed,
-		},
-		invisibleWanted = invisWanted,
-		visibleFloats = collectVisibleFloats(),
-		ui = {
-			language = uiSettings.language,
-			theme = uiSettings.theme,
-			scalePercent = uiSettings.scalePercent,
-			autoLoadConfig = uiSettings.autoLoadConfig,
-		}
-	}
-end
-
-local function writeSavedConfig(payload)
-	local encoded = HttpService:JSONEncode(payload)
-	memoryConfigStore = encoded
-	if type(writefile) == "function" then
-		pcall(function()
-			if type(makefolder) == "function" and type(isfolder) == "function" then
-				if not isfolder("HKG_Official_V2") then
-					makefolder("HKG_Official_V2")
-				end
-			end
-			writefile(CONFIG_FILE_PATH, encoded)
-		end)
-	end
-end
-
-local function readSavedConfig()
-	local raw = nil
-	if type(isfile) == "function" and type(readfile) == "function" then
-		pcall(function()
-			if isfile(CONFIG_FILE_PATH) then
-				raw = readfile(CONFIG_FILE_PATH)
-			end
-		end)
-	end
-	if (not raw or raw == "") and memoryConfigStore then
-		raw = memoryConfigStore
-	end
-	if not raw or raw == "" then
-		return nil
-	end
-	local ok, decoded = pcall(function()
-		return HttpService:JSONDecode(raw)
-	end)
-	return ok and type(decoded) == "table" and decoded or nil
-end
-
-local function syncLockedPlayersFromIds()
-	table.clear(combatConfig.selected)
-	local idSet = {}
-	for _, uid in ipairs(combatConfig.selectedUserIds) do
-		idSet[tonumber(uid)] = true
-	end
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= LocalPlayer and idSet[plr.UserId] then
-			combatConfig.selected[plr] = true
-		end
-	end
-end
-
---========================================
--- LOGIC CHỨC NĂNG CỐT LÕI
---========================================
-local deepY = -4000.2
-local deepCFrame = CFrame.new(9, deepY, 9)
-local surfaceVoidCFrame = CFrame.new(100, -506.8, 90)
-
-local currentTargetPlayer = nil
-local hideVoidRestoreCFrameValue = nil
-local lastSafeCFramePos = nil
-local lastTeleportTime = 0
-local isRetryActive = false
-local spawnLocationCache = {}
-local raycastParams = RaycastParams.new()
-raycastParams.FilterType = Enum.RaycastFilterType.Exclude
-raycastParams.IgnoreWater = true
-
-local wallComboActive = false
-
-local function getCharRoot(char)
-	return char and char:FindFirstChild("HumanoidRootPart")
-end
-
-local function getCharHum(char)
-	return char and char:FindFirstChildOfClass("Humanoid")
-end
-
-local function triggerWallDesync(character, duration)
-	if not combatConfig.wallComboAnywhere or wallComboActive or not character then return end
-	if not getCharRoot(character) then return end
-
-	wallComboActive = true
-	local start = tick()
-	local maxTime = duration or 0.6
-	repeat
-		local r = getCharRoot(character)
-		if r then
-			getgenv().hkgwalldesync = {
-				CFrame = r.CFrame * CFrame.new(0, -0.5, 0) * CFrame.Angles(math.rad(-90), 0, 0)
-			}
-		end
-		task.wait()
-	until tick() >= start + maxTime or not combatConfig.wallComboAnywhere
-	getgenv().hkgwalldesync = nil
-	wallComboActive = false
-end
-
-RunService.Heartbeat:Connect(function()
-	local char = LocalPlayer.Character
-	local root = getCharRoot(char)
-	local hum = getCharHum(char)
-
-	if char and root and hum and hum.Health > 0 and getgenv().hkgwalldesync then
-		local originalCF = root.CFrame
-		local originalVel = root.Velocity
-		local desyncCF = getgenv().hkgwalldesync.CFrame
-
-		if desyncCF then
-			root.CFrame = desyncCF
-			RunService.RenderStepped:Wait()
-			root.CFrame = originalCF
-			root.Velocity = originalVel
-		end
-	end
-end)
-
-local function hookWallComboCharacter(character)
-	if not character then return end
-
-	character.AttributeChanged:Connect(function(attribute)
-		if not combatConfig.wallComboAnywhere or wallComboActive then return end
-		if attribute == "Combo" and character:GetAttribute("Combo") == 5 then
-			task.spawn(triggerWallDesync, character, 0.6)
-		end
-	end)
-
-	character.DescendantAdded:Connect(function(desc)
-		if not combatConfig.wallComboAnywhere then return end
-		if desc:IsA("ObjectValue") and desc.Name:lower() == "wallcombo" then
-			task.spawn(triggerWallDesync, character, desc:GetAttribute("DeleteMe") or 0.6)
-		end
-	end)
-end
-
-if LocalPlayer.Character then
-	hookWallComboCharacter(LocalPlayer.Character)
-end
-
-LocalPlayer.CharacterAdded:Connect(function(newChar)
-	getgenv().hkgwalldesync = nil
-	wallComboActive = false
-	hookWallComboCharacter(newChar)
-end)
-
--- Walkspeed: ghi nhận tốc độ gốc và trả lại đúng tốc độ gốc khi tắt
-local baseSpeedByHum = setmetatable({}, { __mode = "k" })
-local walkspeedHumConn = nil
-
-local function captureBaseWalkspeed(hum)
-	if not hum then return end
-	if not baseSpeedByHum[hum] then
-		local sp = hum.WalkSpeed
-		if type(sp) == "number" and sp > 0 then
-			baseSpeedByHum[hum] = sp
-		else
-			baseSpeedByHum[hum] = 16
-		end
-	end
-end
-
-local function applyWalkspeedNow()
-	local hum = getCharHum(LocalPlayer.Character)
-	if not hum or hum.Health <= 0 then return end
-	captureBaseWalkspeed(hum)
-
-	if walkspeedConfig.enabled then
-		local targetSpeed = math.clamp(tonumber(walkspeedConfig.speed) or 16, 0, 300)
-		if hum.WalkSpeed ~= targetSpeed then
-			hum.WalkSpeed = targetSpeed
-		end
-	end
-end
-
-local function restoreOriginalWalkspeed()
-	local hum = getCharHum(LocalPlayer.Character)
-	if not hum then return end
-	local orig = baseSpeedByHum[hum]
-	if type(orig) ~= "number" or orig <= 0 then
-		orig = 16
-	end
-	pcall(function()
-		hum.PlatformStand = false
-		hum.WalkSpeed = orig
-	end)
-end
-
-local function setWalkspeedEnabled(on)
-	walkspeedConfig.enabled = (on == true)
-	if walkspeedConfig.enabled then
-		applyWalkspeedNow()
-	else
-		restoreOriginalWalkspeed()
-	end
-	refreshAllFloatingButtons()
-end
-
-local function bindWalkspeedCharacter(char)
-	if walkspeedHumConn then
-		walkspeedHumConn:Disconnect()
-		walkspeedHumConn = nil
-	end
-	if not char then return end
-	local hum = char:WaitForChild("Humanoid", 8)
-	if not hum then return end
-	captureBaseWalkspeed(hum)
-	if walkspeedConfig.enabled then
-		applyWalkspeedNow()
-	end
-	walkspeedHumConn = hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
-		if not hum.Parent or hum.Health <= 0 then return end
-		if walkspeedConfig.enabled then
-			local targetSpeed = math.clamp(tonumber(walkspeedConfig.speed) or 16, 0, 300)
-			if hum.WalkSpeed ~= targetSpeed then
-				hum.WalkSpeed = targetSpeed
-			end
-		elseif not baseSpeedByHum[hum] and hum.WalkSpeed > 0 then
-			baseSpeedByHum[hum] = hum.WalkSpeed
-		end
-	end)
-end
-
-if LocalPlayer.Character then
-	task.spawn(bindWalkspeedCharacter, LocalPlayer.Character)
-end
-LocalPlayer.CharacterAdded:Connect(function(char)
-	task.wait(0.05)
-	task.spawn(bindWalkspeedCharacter, char)
-end)
-
-RunService.Heartbeat:Connect(function()
-	if walkspeedConfig.enabled then
-		applyWalkspeedNow()
-	end
-end)
-RunService.Stepped:Connect(function()
-	if walkspeedConfig.enabled then
-		applyWalkspeedNow()
-	end
-end)
-
-local fallenLockConnection = nil
-local function setFallenLockState(on)
-	if fallenLockConnection then
-		fallenLockConnection:Disconnect()
-		fallenLockConnection = nil
-	end
-	if on then
-		pcall(function() workspace.FallenPartsDestroyHeight = 0/0 end)
-		fallenLockConnection = workspace:GetPropertyChangedSignal("FallenPartsDestroyHeight"):Connect(function()
-			local h = workspace.FallenPartsDestroyHeight
-			if h == h then
-				pcall(function() workspace.FallenPartsDestroyHeight = 0/0 end)
-			end
-		end)
-	else
-		pcall(function() workspace.FallenPartsDestroyHeight = -500 end)
-	end
-end
-setFallenLockState(combatConfig.antiVoid)
-
-local virtualFloorPart = workspace:FindFirstChild("HKG_AntiVoidFloor")
-if not virtualFloorPart then
-	virtualFloorPart = Instance.new("Part")
-	virtualFloorPart.Name = "HKG_AntiVoidFloor"
-	virtualFloorPart.Size = Vector3.new(2048, 2, 2048)
-	virtualFloorPart.Anchored = true
-	virtualFloorPart.CanCollide = true
-	virtualFloorPart.Transparency = 1
-	virtualFloorPart.Parent = workspace
-end
-
-local function isValidSpawnLocation(obj)
-	return obj and obj:IsA("SpawnLocation") and obj.CanCollide and obj.Transparency < 1
-end
-for _, v in ipairs(workspace:GetDescendants()) do
-	if isValidSpawnLocation(v) then
-		table.insert(spawnLocationCache, v)
-	end
-end
-workspace.DescendantAdded:Connect(function(v)
-	if isValidSpawnLocation(v) then
-		table.insert(spawnLocationCache, v)
-	end
-end)
-
-local lastHPByHum = setmetatable({}, { __mode = "k" })
-local function bindAntiVoidCharacter(char)
-	if not char then return end
-	local hum = char:WaitForChild("Humanoid", 8)
-	local hrp = char:WaitForChild("HumanoidRootPart", 8)
-	if not hum or not hrp then return end
-
-	lastHPByHum[hum] = hum.Health
-
-	local hpConn
-	hpConn = hum:GetPropertyChangedSignal("Health"):Connect(function()
-		if not hum.Parent or not hrp.Parent then
-			if hpConn then hpConn:Disconnect() end
-			return
-		end
-		if combatConfig.antiVoid and hum.Health <= 0 and (lastHPByHum[hum] or 0) > 0 and hrp.Position.Y <= 0 then
-			hum.Health = lastHPByHum[hum]
-		elseif hum.Health > 0 then
-			lastHPByHum[hum] = hum.Health
-		end
-	end)
-end
-
-if LocalPlayer.Character then
-	task.spawn(bindAntiVoidCharacter, LocalPlayer.Character)
-end
-LocalPlayer.CharacterAdded:Connect(function(char)
-	hideVoidRestoreCFrameValue = nil
-	task.wait(0.05)
-	task.spawn(bindAntiVoidCharacter, char)
-end)
-
-RunService.RenderStepped:Connect(function()
-	local char = LocalPlayer.Character
-	local hrp = char and char:FindFirstChild("HumanoidRootPart")
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	if not hrp or not hum then return end
-
-	if combatConfig.antiVoid and hrp.Position.Y < -50 then
-		virtualFloorPart.Position = Vector3.new(hrp.Position.X, hrp.Position.Y - 12, hrp.Position.Z)
-	else
-		virtualFloorPart.Position = Vector3.new(0, -50000, 0)
-	end
-
-	if hum.Health > 0 then
-		lastHPByHum[hum] = hum.Health
-	end
-end)
-
-local function isPlayerAlive(player)
-	if not player or player == LocalPlayer then return false end
-	local ok, res = pcall(function()
-		if not player.Parent then return false end
-		local char = player.Character
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		local hrp = char and char:FindFirstChild("HumanoidRootPart")
-		return hum and hrp and hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead
-	end)
-	return ok and res
-end
-
-local function getLockedLivingPlayers()
-	local list = {}
-	for plr, on in pairs(combatConfig.selected) do
-		if on and typeof(plr) == "Instance" and plr:IsA("Player") and plr.Parent and isPlayerAlive(plr) then
-			table.insert(list, plr)
-		end
-	end
-	return list
-end
-
-local function getAllLivingPlayers()
-	local list = {}
-	for _, p in ipairs(Players:GetPlayers()) do
-		if isPlayerAlive(p) then
-			table.insert(list, p)
-		end
-	end
-	return list
-end
-
-local function getNearestPlayer(list)
-	if not list or #list == 0 then return nil end
-	local myChar = LocalPlayer.Character
-	local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
-	if not myHRP then return list[1] end
-
-	local best, bestDist = nil, math.huge
-	for _, p in ipairs(list) do
-		local tHRP = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
-		if tHRP then
-			local d = (tHRP.Position - myHRP.Position).Magnitude
-			if d < bestDist then
-				bestDist = d
-				best = p
-			end
-		end
-	end
-	return best or list[1]
-end
-
-local function isCurrentTargetValid()
-	if not currentTargetPlayer then return false end
-	local ok, valid = pcall(function()
-		if not currentTargetPlayer.Parent or not isPlayerAlive(currentTargetPlayer) then return false end
-		local char = currentTargetPlayer.Character
-		if not char or not char.Parent or not char:FindFirstChild("HumanoidRootPart") then return false end
-		if combatConfig.targetMode == "lock" then
-			return combatConfig.selected[currentTargetPlayer] == true
-		end
-		return true
-	end)
-	return ok and valid
-end
-
-local function acquireNewTarget(force)
-	if not force and isCurrentTargetValid() then return currentTargetPlayer end
-
-	local candidates
-	if combatConfig.targetMode == "lock" then
-		candidates = getLockedLivingPlayers()
-		if #candidates == 0 then
-			currentTargetPlayer = nil
-			return nil
-		end
-	else
-		candidates = getAllLivingPlayers()
-	end
-
-	if #candidates == 0 then
-		currentTargetPlayer = nil
-		return nil
-	end
-
-	if #candidates == 1 then
-		currentTargetPlayer = candidates[1]
-		return currentTargetPlayer
-	end
-
-	if combatConfig.targetMode == "nearest" then
-		currentTargetPlayer = getNearestPlayer(candidates)
-		return currentTargetPlayer
-	end
-
-	local prev = currentTargetPlayer
-	local pick, tries = nil, 0
-	repeat
-		pick = candidates[math.random(1, #candidates)]
-		tries += 1
-	until pick ~= prev or tries > 20
-	currentTargetPlayer = pick
-	return currentTargetPlayer
-end
-
--- Logic tự động chuyển mục tiêu tích hợp trực tiếp vào Attack
-task.spawn(function()
-	while task.wait(0.12) do
-		if combatConfig.enabled then
-			if combatConfig.targetMode == "nearest" then
-				local nearest = getNearestPlayer(getAllLivingPlayers())
-				if nearest and nearest ~= currentTargetPlayer then
-					currentTargetPlayer = nearest
-				elseif not isCurrentTargetValid() and combatConfig.autoNextTarget then
-					acquireNewTarget(false)
-				end
-			elseif combatConfig.autoNextTarget and not isCurrentTargetValid() then
-				acquireNewTarget(false)
-			end
-		end
-	end
-end)
-
-local function computeCombatPosAndLook(tP)
-	local dist = combatConfig.distance or 5
-	local h = combatConfig.height or 1.5
-	local mode = combatConfig.mode or "behind"
-	local basePos = tP.Position
-
-	if mode == "orbit" then
-		local center = basePos
-		local t = tick() * (combatConfig.orbitSpeed or 5)
-		local pos = center + Vector3.new(math.cos(t) * dist, h, math.sin(t) * dist)
-		return pos, center
-	elseif mode == "down" then
-		local pos = basePos - Vector3.new(0, dist + 0.5, 0)
-		return pos, basePos
-	else
-		local look = tP.CFrame.LookVector
-		local pos = basePos - (look * dist) + Vector3.new(0, h, 0)
-		return pos, basePos
-	end
-end
-
-local function applyPosition()
-	local character = LocalPlayer.Character
-	if not character then return end
-	local root = character:FindFirstChild("HumanoidRootPart")
-	local humanoid = character:FindFirstChildOfClass("Humanoid")
-	if not root or not humanoid or humanoid.Health <= 0 then return end
-
-	if combatConfig.antiVoid then
-		local now = tick()
-		raycastParams.FilterDescendantsInstances = {character}
-		local pos = root.Position
-		local vel = root.AssemblyLinearVelocity
-		local velY = vel.Y
-		local absX, absZ = math.abs(pos.X), math.abs(pos.Z)
-		local state = humanoid:GetState()
-
-		if (state == Enum.HumanoidStateType.Running or state == Enum.HumanoidStateType.Landed)
-			and math.abs(velY) < 10 and absX < 8000 and absZ < 8000 and pos.Y > -85 then
-			local groundCheck = workspace:Raycast(pos, Vector3.new(0, -15, 0), raycastParams)
-			if groundCheck and groundCheck.Instance and groundCheck.Instance.CanCollide and groundCheck.Instance.AssemblyLinearVelocity.Magnitude < 50 then
-				lastSafeCFramePos = root.CFrame
-			end
-		end
-
-		local isFallingDeep = pos.Y < -85
-		local isFlinging = velY < -400 and pos.Y < 150
-		local isOutOfBounds = absX > 9500 or absZ > 9500
-		if (isFallingDeep or isFlinging or isOutOfBounds) and not combatConfig.hideVoid and (now - lastTeleportTime) > 0.4 then
-			local longRay = workspace:Raycast(pos, Vector3.new(0, -2000, 0), raycastParams)
-			local isRealVoid = true
-			if longRay and longRay.Instance and longRay.Instance.CanCollide then
-				local pName = longRay.Instance.Name:lower()
-				local parentName = longRay.Instance.Parent and longRay.Instance.Parent.Name:lower() or ""
-				if not (pName:find("kill") or parentName:find("kill")) then isRealVoid = false end
-			end
-			if (pos - surfaceVoidCFrame.Position).Magnitude < 60 then isRealVoid = true end
-			if isRealVoid then
-				lastTeleportTime = now
-				for _, obj in ipairs(character:GetDescendants()) do
-					if obj:IsA("Constraint") then obj.Enabled = false end
-				end
-				root.AssemblyLinearVelocity = Vector3.new(vel.X, math.max(velY, -50), vel.Z)
-				local targetCF, minDist = nil, math.huge
-				for _, spawn in ipairs(spawnLocationCache) do
-					local d = (pos - spawn.Position).Magnitude
-					if d < minDist then minDist = d; targetCF = spawn.CFrame + Vector3.new(0, 5, 0) end
-				end
-				if lastSafeCFramePos and lastSafeCFramePos.Position.Y < -85 then lastSafeCFramePos = nil end
-				targetCF = targetCF or lastSafeCFramePos or CFrame.new(0, 100, 0)
-				local function performTeleport()
-					root.CFrame = targetCF
-					root.AssemblyLinearVelocity = Vector3.zero
-					root.AssemblyAngularVelocity = Vector3.zero
-				end
-				performTeleport()
-				RunService.Heartbeat:Once(function()
-					task.wait(0.05)
-					if (root.Position - targetCF.Position).Magnitude > 25 and not isRetryActive then
-						isRetryActive = true
-						performTeleport()
-						task.delay(0.5, function() isRetryActive = false end)
-					end
-				end)
-			end
-		end
-	end
-
-	if combatConfig.hideVoid then
-		if combatConfig.enabled and isCurrentTargetValid() then
-			local tp = currentTargetPlayer.Character.HumanoidRootPart.Position
-			root.CFrame = CFrame.lookAt(Vector3.new(tp.X, deepY, tp.Z), Vector3.new(tp.X, tp.Y, tp.Z))
-		else
-			root.CFrame = deepCFrame
-		end
-		root.AssemblyLinearVelocity = Vector3.zero
-		root.AssemblyAngularVelocity = Vector3.zero
-		return
-	end
-
-	if not combatConfig.enabled or not isCurrentTargetValid() then return end
-
-	local tP = currentTargetPlayer.Character.HumanoidRootPart
-	local finalPos, lookAtPos = computeCombatPosAndLook(tP)
-
-	root.CFrame = CFrame.lookAt(finalPos, lookAtPos)
-	root.AssemblyLinearVelocity = Vector3.zero
-	root.AssemblyAngularVelocity = Vector3.zero
-	root.Velocity = Vector3.new(0, 0.01, 0)
-end
-RunService.Heartbeat:Connect(applyPosition)
-
-local setter = (type(sethiddenproperty) == "function" and sethiddenproperty)
-	or (type(set_hidden_property) == "function" and set_hidden_property)
-	or (type(set_hidden_prop) == "function" and set_hidden_prop)
-	or (type(_sethiddenproperty2) == "function" and _sethiddenproperty2) or nil
-local hasInstanceHandle = (type(InstanceHandle) == "table" and type(InstanceHandle.new) == "function")
-local hasSimRadius = (type(setsimulationradius) == "function")
-
-local function setPhysRep(root, target)
-	if not root or not setter then return end
-	local ref = target
-	if target and hasInstanceHandle then
-		local ok, h = pcall(InstanceHandle.new, target)
-		if ok and h then ref = h end
-	end
-	pcall(setter, root, "NetworkOwner", LocalPlayer)
-	pcall(setter, root, "NetworkOwnershipRule", Enum.NetworkOwnership.Manual)
-	pcall(setter, root, "PhysicsRepRootRef", ref)
-	pcall(setter, root, "PhysicsRepRootPart", target)
-	pcall(setter, root, "NetworkIsSleeping", false)
-end
-
-local AC = {
-	Enabled = false,
-	Offset = CFrame.new(0, 1.5, 5),
-	TargetHRP = nil,
-	MyHRP = nil,
-	MyHum = nil,
-	CharConn = nil,
-	TargetPlayer = nil,
-}
-
-local function bindAttachChar(char)
-	AC.MyHRP = char:WaitForChild("HumanoidRootPart", 5)
-	AC.MyHum = char:WaitForChild("Humanoid", 5)
-	if AC.MyHRP then setPhysRep(AC.MyHRP, nil) end
-end
-if LocalPlayer.Character then bindAttachChar(LocalPlayer.Character) end
-LocalPlayer.CharacterAdded:Connect(bindAttachChar)
-
-local function attachTo(plr)
-	if not plr or plr == LocalPlayer then return end
-	if AC.TargetPlayer == plr and AC.Enabled then return end
-	if AC.CharConn then AC.CharConn:Disconnect(); AC.CharConn = nil end
-
-	AC.TargetPlayer = plr
-	AC.Enabled = true
-	AC.TargetHRP = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart") or nil
-	AC.CharConn = plr.CharacterAdded:Connect(function(c)
-		task.wait(0.2)
-		AC.TargetHRP = c:FindFirstChild("HumanoidRootPart")
-	end)
-
-	if hasSimRadius then pcall(function() setsimulationradius(100000, 100000) end) end
-	if setter then
-		pcall(setter, LocalPlayer, "MaximumSimulationRadius", 100000)
-		pcall(setter, LocalPlayer, "SimulationRadius", 100000)
-	end
-end
-
-local function detach()
-	if not AC.Enabled then return end
-	AC.Enabled = false
-	AC.TargetHRP = nil
-	AC.TargetPlayer = nil
-	if AC.CharConn then AC.CharConn:Disconnect(); AC.CharConn = nil end
-	if AC.MyHRP then
-		setPhysRep(AC.MyHRP, nil)
-		AC.MyHRP.CanCollide = true
-		if AC.MyHum then
-			AC.MyHum.PlatformStand = false
-			pcall(function() AC.MyHum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
-		end
-	end
-	if walkspeedConfig.enabled then
-		applyWalkspeedNow()
-	else
-		restoreOriginalWalkspeed()
-	end
-end
-
-local function attachLoop()
-	if not AC.MyHRP or not AC.MyHRP.Parent then return end
-	if not AC.Enabled then return end
-	if not combatConfig.enabled or combatConfig.hideVoid then return end
-
-	if not AC.TargetHRP or not AC.TargetHRP.Parent then
-		if AC.TargetPlayer and AC.TargetPlayer.Character then
-			AC.TargetHRP = AC.TargetPlayer.Character:FindFirstChild("HumanoidRootPart")
-		end
-		if not AC.TargetHRP then return end
-	end
-
-	if AC.MyHum then AC.MyHum.PlatformStand = true end
-	AC.MyHRP.CanCollide = false
-
-	setPhysRep(AC.MyHRP, AC.TargetHRP)
-
-	local finalPos, lookAtPos = computeCombatPosAndLook(AC.TargetHRP)
-	AC.MyHRP.AssemblyLinearVelocity = Vector3.zero
-	AC.MyHRP.AssemblyAngularVelocity = Vector3.zero
-	AC.MyHRP.Velocity = Vector3.new(0, 0.01, 0)
-	AC.MyHRP.CFrame = CFrame.lookAt(finalPos, lookAtPos)
-end
-
-RunService.PreSimulation:Connect(attachLoop)
-RunService.RenderStepped:Connect(attachLoop)
-RunService.Heartbeat:Connect(attachLoop)
-
-task.spawn(function()
-	local lastTarget = nil
-	while task.wait(0.15) do
-		local sEnabled = combatConfig.enabled == true
-		local sTarget = isCurrentTargetValid() and currentTargetPlayer or nil
-		local suppressed = (not sEnabled) or combatConfig.hideVoid
-
-		AC.Offset = CFrame.new(0, combatConfig.height or 1.5, combatConfig.distance or 5)
-
-		if sEnabled and sTarget and not suppressed then
-			if sTarget ~= lastTarget or not AC.Enabled then
-				lastTarget = sTarget
-				attachTo(sTarget)
-			end
-		else
-			if AC.Enabled then detach() end
-			if not sEnabled then lastTarget = nil end
-		end
-	end
-end)
-
-local isProcessingInvis = false
-local invisAnimTrack = nil
-local lastInvisHumanoid = nil
-local invisConnections = {}
-local isInvisible = false
-local invisTransparency = 0.5
-
-local function applyTransparencyToPart(part)
-	if not part:IsA("BasePart") then return end
-	if part.Name == "HumanoidRootPart" or part.Transparency == 1 or part.Name:lower():find("hitbox") then return end
-	part.LocalTransparencyModifier = invisTransparency
-	local conn = part:GetPropertyChangedSignal("LocalTransparencyModifier"):Connect(function()
-		if not isInvisible then return end
-		if part.LocalTransparencyModifier ~= invisTransparency then
-			part.LocalTransparencyModifier = invisTransparency
-		end
-	end)
-	table.insert(invisConnections, conn)
-end
-
-local function setupInvisibleForCharacter(char)
-	for _, desc in ipairs(char:GetDescendants()) do
-		applyTransparencyToPart(desc)
-	end
-	local conn = char.DescendantAdded:Connect(function(desc)
-		if isInvisible then applyTransparencyToPart(desc) end
-	end)
-	table.insert(invisConnections, conn)
-end
-
-local function disableInvisible()
-	if not isInvisible then return end
-	isInvisible = false
-	isProcessingInvis = false
-	if invisAnimTrack then
-		pcall(function()
-			if invisAnimTrack.IsPlaying then invisAnimTrack:Stop() end
-			invisAnimTrack:Destroy()
-		end)
-		invisAnimTrack = nil
-	end
-	lastInvisHumanoid = nil
-	for _, conn in ipairs(invisConnections) do
-		pcall(function() conn:Disconnect() end)
-	end
-	table.clear(invisConnections)
-	local char = LocalPlayer.Character
-	if char then
-		for _, part in ipairs(char:GetDescendants()) do
-			if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
-				part.LocalTransparencyModifier = 0
-			end
-		end
-	end
-end
-
-local function enableInvisible()
-	if isInvisible then return end
-	local char = LocalPlayer.Character
-	if not char then return end
-	isInvisible = true
-	isProcessingInvis = false
-	setupInvisibleForCharacter(char)
-end
-
-LocalPlayer.CharacterAdded:Connect(function(char)
-	task.wait(0.1)
-	if invisWanted then
-		isInvisible = true
-		setupInvisibleForCharacter(char)
-	end
-end)
-
-RunService.Heartbeat:Connect(function()
-	if isProcessingInvis then return end
-	isProcessingInvis = true
-
-	local character = LocalPlayer.Character
-	local hum = character and character:FindFirstChildOfClass("Humanoid")
-	local hrp = character and character:FindFirstChild("HumanoidRootPart")
-
-	if not character or not hum or not hrp then
-		isProcessingInvis = false
-		return
-	end
-
-	if hum.Health <= 0 then
-		if isInvisible then task.spawn(disableInvisible) end
-		isProcessingInvis = false
-		return
-	end
-
-	local currentAnim = nil
-	if isInvisible then
-		if lastInvisHumanoid ~= hum then
-			if invisAnimTrack then
-				pcall(function()
-					if invisAnimTrack.IsPlaying then invisAnimTrack:Stop() end
-					invisAnimTrack:Destroy()
-				end)
-				invisAnimTrack = nil
-			end
-			lastInvisHumanoid = hum
-		end
-
-		local animator = hum:FindFirstChildOfClass("Animator")
-		if animator then
-			if not invisAnimTrack or invisAnimTrack.Parent == nil then
-				local anim = Instance.new("Animation")
-				anim.AnimationId = "rbxassetid://71181015443030"
-				invisAnimTrack = animator:LoadAnimation(anim)
-				invisAnimTrack.Priority = Enum.AnimationPriority.Action4
-				invisAnimTrack:Play()
-				invisAnimTrack:AdjustSpeed(0)
-				invisAnimTrack:AdjustWeight(2e9)
-			end
-			currentAnim = invisAnimTrack
-			currentAnim.TimePosition = 13.45
-		end
-	end
-
-	RunService.RenderStepped:Wait()
-
-	if currentAnim and currentAnim.IsPlaying then
-		pcall(function() currentAnim:Stop() end)
-	end
-
-	isProcessingInvis = false
-end)
-
-local function setHideVoidState(on)
-	combatConfig.hideVoid = (on == true)
-	local char = LocalPlayer.Character
-	local rootPart = char and char:FindFirstChild("HumanoidRootPart")
-	if combatConfig.hideVoid then
-		if rootPart then
-			hideVoidRestoreCFrameValue = rootPart.CFrame
-			rootPart.CFrame = deepCFrame
-			rootPart.AssemblyLinearVelocity = Vector3.zero
-			rootPart.AssemblyAngularVelocity = Vector3.zero
-		end
-	else
-		if not rootPart then return end
-		local restore = hideVoidRestoreCFrameValue
-		hideVoidRestoreCFrameValue = nil
-		if restore then
-			rootPart.CFrame = restore
-		elseif combatConfig.enabled and isCurrentTargetValid() then
-			local targetRoot = currentTargetPlayer.Character:FindFirstChild("HumanoidRootPart")
-			if targetRoot then
-				local finalPos, lookAtPos = computeCombatPosAndLook(targetRoot)
-				rootPart.CFrame = CFrame.lookAt(finalPos, lookAtPos)
-			end
-		elseif rootPart.Position.Y < -100 then
-			rootPart.CFrame = CFrame.new(rootPart.Position.X, 5, rootPart.Position.Z)
-		end
-		rootPart.AssemblyLinearVelocity = Vector3.zero
-		rootPart.AssemblyAngularVelocity = Vector3.zero
-	end
-	refreshAllFloatingButtons()
-end
-
---========================================
--- TẠO CÁC TAB & ĐIỀU KHIỂN
---========================================
-local Info = Window:Tab({
-	Title = L("tabInfo"),
-	Icon = "user-round",
-})
-
-local secProfile = Info:Section({
-	Title = L("secProfile"),
-	TextSize = 14,
-})
-
-local accountAgeDays = LocalPlayer.AccountAge or 0
-local membershipName = tostring(LocalPlayer.MembershipType):gsub("Enum%.MembershipType%.", "")
-
-local function formatProfileDesc()
-	return string.format(
-		L("profileDesc"),
-		LocalPlayer.UserId,
-		accountAgeDays,
-		membershipName
-	)
-end
-
-local avatarCard = Info:Paragraph({
-	Title = LocalPlayer.DisplayName .. " (@" .. LocalPlayer.Name .. ")",
-	Desc = formatProfileDesc(),
-	Image = PLAYER_THUMB_URL,
-})
-
-task.spawn(function()
-	local fetched = getPlayerAvatar(LocalPlayer.UserId, Enum.ThumbnailType.AvatarBust, Enum.ThumbnailSize.Size420x420)
-	local finalImg = (fetched and fetched ~= "") and fetched or PLAYER_THUMB_URL
-	if avatarCard and avatarCard.Set then
-		pcall(function()
-			avatarCard:Set({
-				Title = LocalPlayer.DisplayName .. " (@" .. LocalPlayer.Name .. ")",
-				Desc = formatProfileDesc(),
-				Image = finalImg,
-			})
-		end)
-	end
-end)
-
-Info:Divider()
-
-local secStatusEnv = Info:Section({
-	Title = L("secStatusEnv"),
-	TextSize = 14,
-})
-
-local statusParagraph = Info:Paragraph({
-	Title = L("statusReadyTitle"),
-	Desc = L("statusReadyDesc"),
-	Image = "activity",
-})
-
-local lightingParagraph = Info:Paragraph({
-	Title = L("lightingLoadingTitle"),
-	Desc = L("lightingLoadingDesc"),
-	Image = "sparkles",
-})
-
-local versionParagraph = Info:Paragraph({
-	Title = L("versionTitle"),
-	Desc = L("versionDesc"),
-	Image = "shield",
-})
-
-local lastEnvSnapshot = nil
-local function refreshStatusAndLighting()
-	if not lastEnvSnapshot then
-		pcall(function()
-			statusParagraph:Set({
-				Title = L("statusReadyTitle"),
-				Desc = L("statusReadyDesc"),
-			})
-			lightingParagraph:Set({
-				Title = L("lightingLoadingTitle"),
-				Desc = L("lightingLoadingDesc"),
-			})
-		end)
-		return
-	end
-	local s = lastEnvSnapshot
-	pcall(function()
-		statusParagraph:Set({
-			Title = string.format(L("statusLiveTitle"), s.timePhase),
-			Desc = string.format(L("statusLiveDesc"), s.fps, s.ping, s.shadowStatus),
-		})
-		lightingParagraph:Set({
-			Title = string.format(L("lightingLiveTitle"), s.brightness, s.clockTime),
-			Desc = string.format(L("lightingLiveDesc"), s.ambR, s.ambG, s.ambB, s.exposure),
-		})
-	end)
-end
-
-task.spawn(function()
-	while Window do
-		task.wait(2)
-		local fps = math.floor(1 / math.max(RunService.RenderHeartbeat:Wait(), 1 / 240))
-		local ping = 0
-		pcall(function()
-			local item = Stats.Network.ServerStatsItem["Data Ping"]
-			if item then
-				ping = math.floor(item:GetValue())
-			end
-		end)
-
-		local clockTime = Lighting.ClockTime
-		local brightness = Lighting.Brightness
-		local timePhase = (clockTime >= 6 and clockTime < 18) and L("dayPhase") or L("nightPhase")
-		local shadowStatus = Lighting.GlobalShadows and L("shadowsOn") or L("shadowsOff")
-
-		lastEnvSnapshot = {
-			fps = fps,
-			ping = ping,
-			clockTime = clockTime,
-			brightness = brightness,
-			timePhase = timePhase,
-			shadowStatus = shadowStatus,
-			ambR = math.floor(Lighting.Ambient.R * 255),
-			ambG = math.floor(Lighting.Ambient.G * 255),
-			ambB = math.floor(Lighting.Ambient.B * 255),
-			exposure = Lighting.ExposureCompensation,
-		}
-		refreshStatusAndLighting()
-	end
-end)
-
---========================================
--- TAB 2: TẤN CÔNG (ATTACK)
---========================================
-local Combat = Window:Tab({
-	Title = L("tabCombat"),
-	Icon = "swords",
-})
-
-local secCombat = Combat:Section({
-	Title = L("secCombat"),
-	TextSize = 14,
-})
-
-local targetModeCodeToLabel = {
-	random = function() return L("tmRandom") end,
-	nearest = function() return L("tmNearest") end,
-	lock = function() return L("tmLock") end,
-}
-
-local attachModeCodeToLabel = {
-	behind = function() return L("amBehind") end,
-	orbit = function() return L("amOrbit") end,
-	down = function() return L("amDown") end,
-}
-
-local function labelToTargetMode(lbl)
-	if lbl == LOCALE.vi.tmNearest or lbl == LOCALE.en.tmNearest then return "nearest" end
-	if lbl == LOCALE.vi.tmLock or lbl == LOCALE.en.tmLock then return "lock" end
-	return "random"
-end
-
-local function labelToAttachMode(lbl)
-	if lbl == LOCALE.vi.amOrbit or lbl == LOCALE.en.amOrbit then return "orbit" end
-	if lbl == LOCALE.vi.amDown or lbl == LOCALE.en.amDown then return "down" end
-	return "behind"
-end
-
-local playerLabelToInstance = {}
-local function getPlayerLockChoices()
-	table.clear(playerLabelToInstance)
-	local names = {}
-	local list = Players:GetPlayers()
-	table.sort(list, function(a, b)
-		return string.lower(a.DisplayName .. a.Name) < string.lower(b.DisplayName .. b.Name)
-	end)
-	for _, plr in ipairs(list) do
-		if plr ~= LocalPlayer and plr.Parent then
-			local label = plr.DisplayName .. " (@" .. plr.Name .. ")"
-			playerLabelToInstance[label] = plr
-			table.insert(names, label)
-		end
-	end
-	if #names == 0 then
-		table.insert(names, L("lockListEmpty"))
-	end
-	return names
-end
-
-local function getSelectedPlayerLabels()
-	local chosen = {}
-	for plr, isOn in pairs(combatConfig.selected) do
-		if isOn and typeof(plr) == "Instance" and plr:IsA("Player") and plr.Parent then
-			table.insert(chosen, plr.DisplayName .. " (@" .. plr.Name .. ")")
-		end
-	end
-	return chosen
-end
-
-local isSyncingUI = false
-local floatToggleControllers = {}
-
-local function addFloatingToggleForFeature(parentTab, key, nameKey, getActiveFn, setActiveFn, uiToggleRefGetter)
-	local controller = registerFloatingFeature(key, function() return L(nameKey) end, getActiveFn, function(nextVal)
-		setActiveFn(nextVal)
-		local tgl = uiToggleRefGetter()
-		if tgl and tgl.Set then
-			isSyncingUI = true
-			pcall(function() tgl:Set(nextVal) end)
-			isSyncingUI = false
-		end
-	end)
-	floatToggleControllers[key] = controller
-
-	local floatTgl = parentTab:Toggle({
-		Title = string.format(L("floatTogglePrefix"), L(nameKey)),
-		Desc = string.format(L("floatToggleDesc"), L(nameKey)),
-		Value = false,
-		Callback = function(v)
-			if isSyncingUI then return end
-			controller.setVisible(v == true)
-		end,
-	})
-
-	return {
-		floatToggle = floatTgl,
-		controller = controller,
-		nameKey = nameKey,
-	}
-end
-
-local function setAttackState(on)
-	combatConfig.enabled = (on == true)
-	if combatConfig.enabled then
-		acquireNewTarget(true)
-	else
-		currentTargetPlayer = nil
-		detach()
-	end
-	refreshAllFloatingButtons()
-end
-
-attackToggle = Combat:Toggle({
-	Title = L("attackToggle"),
-	Desc = L("attackDesc"),
-	Value = combatConfig.enabled,
-	Callback = function(v)
-		if isSyncingUI then return end
-		setAttackState(v == true)
-	end,
-})
-local attackFloatMeta = addFloatingToggleForFeature(Combat, "attack", "attackToggle", function() return combatConfig.enabled end, setAttackState, function() return attackToggle end)
-
-local function setWallComboState(on)
-	combatConfig.wallComboAnywhere = (on == true)
-	if not combatConfig.wallComboAnywhere then
-		getgenv().hkgwalldesync = nil
-		wallComboActive = false
-	end
-	refreshAllFloatingButtons()
-end
-
-wallComboToggle = Combat:Toggle({
-	Title = L("wallComboToggle"),
-	Desc = L("wallComboDesc"),
-	Value = combatConfig.wallComboAnywhere,
-	Callback = function(v)
-		if isSyncingUI then return end
-		setWallComboState(v == true)
-	end,
-})
-local wallComboFloatMeta = addFloatingToggleForFeature(Combat, "wallCombo", "wallComboToggle", function() return combatConfig.wallComboAnywhere end, setWallComboState, function() return wallComboToggle end)
-
-targetModeDropdown = Combat:Dropdown({
-	Title = L("targetModeDropdown"),
-	Desc = L("targetModeDesc"),
-	Values = { L("tmRandom"), L("tmNearest"), L("tmLock") },
-	Value = targetModeCodeToLabel[combatConfig.targetMode](),
-	Callback = function(selectedVal)
-		if isSyncingUI then return end
-		local chosen = type(selectedVal) == "table" and selectedVal[1] or selectedVal
-		combatConfig.targetMode = labelToTargetMode(chosen)
-		acquireNewTarget(true)
-	end,
-})
-
-lockListDropdown = Combat:Dropdown({
-	Title = L("lockListDropdown"),
-	Desc = L("lockListDesc"),
-	Values = getPlayerLockChoices(),
-	Value = getSelectedPlayerLabels(),
-	Multi = true,
-	AllowNone = true,
-	Callback = function(selectedList)
-		if isSyncingUI then return end
-		table.clear(combatConfig.selected)
-		table.clear(combatConfig.selectedUserIds)
-		if type(selectedList) == "table" then
-			for _, itemLabel in ipairs(selectedList) do
-				local plr = playerLabelToInstance[itemLabel]
-				if plr and plr.Parent then
-					combatConfig.selected[plr] = true
-					table.insert(combatConfig.selectedUserIds, plr.UserId)
-				end
-			end
-		end
-		if #combatConfig.selectedUserIds > 0 then
-			combatConfig.targetMode = "lock"
-			isSyncingUI = true
-			pcall(function() targetModeDropdown:Select(L("tmLock")) end)
-			isSyncingUI = false
-		end
-		acquireNewTarget(true)
-	end,
-})
-
-attachModeDropdown = Combat:Dropdown({
-	Title = L("attachModeDropdown"),
-	Desc = L("attachModeDesc"),
-	Values = { L("amBehind"), L("amOrbit"), L("amDown") },
-	Value = attachModeCodeToLabel[combatConfig.mode](),
-	Callback = function(selectedVal)
-		if isSyncingUI then return end
-		local chosen = type(selectedVal) == "table" and selectedVal[1] or selectedVal
-		combatConfig.mode = labelToAttachMode(chosen)
-	end,
-})
-
-distanceSlider = Combat:Slider({
-	Title = L("distanceSlider"),
-	Desc = L("distanceDesc"),
-	Step = 0.5,
-	Value = { Min = 0, Max = 50, Default = combatConfig.distance },
-	Callback = function(val)
-		combatConfig.distance = math.clamp(tonumber(val) or 5, 0, 50)
-		AC.Offset = CFrame.new(0, combatConfig.height or 1.5, combatConfig.distance or 5)
-	end,
-})
-
-heightSlider = Combat:Slider({
-	Title = L("heightSlider"),
-	Desc = L("heightDesc"),
-	Step = 0.5,
-	Value = { Min = -20, Max = 20, Default = combatConfig.height },
-	Callback = function(val)
-		combatConfig.height = math.clamp(tonumber(val) or 1.5, -20, 20)
-		AC.Offset = CFrame.new(0, combatConfig.height or 1.5, combatConfig.distance or 5)
-	end,
-})
-
-orbitSpeedSlider = Combat:Slider({
-	Title = L("orbitSpeedSlider"),
-	Desc = L("orbitSpeedDesc"),
-	Step = 0.5,
-	Value = { Min = 1, Max = 30, Default = combatConfig.orbitSpeed },
-	Callback = function(val)
-		combatConfig.orbitSpeed = math.clamp(tonumber(val) or 5, 1, 30)
-	end,
-})
-
---========================================
--- TAB 3: KỸ NĂNG & HỖ TRỢ (TECH & HELP)
---========================================
-local TechHelp = Window:Tab({
-	Title = L("tabTechHelp"),
-	Icon = "sparkles",
-})
-
-local secTechHelp = TechHelp:Section({
-	Title = L("secTechHelp"),
-	TextSize = 14,
-})
-
-local techHelpPara = TechHelp:Paragraph({
-	Title = L("techHelpTitle"),
-	Desc = L("techHelpPlaceholder"),
-	Image = "sparkles",
-})
-
---========================================
--- TAB 4: TRANG PHỤC & CHIÊU THỨC (MOVESET)
---========================================
-local Moveset = Window:Tab({
-	Title = L("tabMoveset"),
-	Icon = "shirt",
-})
-
-local secMoveset = Moveset:Section({
-	Title = L("secMoveset"),
-	TextSize = 14,
-})
-
-local movesetPara = Moveset:Paragraph({
-	Title = L("movesetTitle"),
-	Desc = L("movesetPlaceholder"),
-	Image = "shirt",
-})
-
---========================================
--- TAB 5: TIỆN ÍCH (UTILITY)
---========================================
-local Utility = Window:Tab({
-	Title = L("tabUtility"),
-	Icon = "layers",
-})
-
-local secUtility = Utility:Section({
-	Title = L("secUtility"),
-	TextSize = 14,
-})
-
-local function setAntiVoidState(on)
-	combatConfig.antiVoid = (on == true)
-	setFallenLockState(combatConfig.antiVoid)
-	refreshAllFloatingButtons()
-end
-
-antiVoidToggle = Utility:Toggle({
-	Title = L("antiVoidToggle"),
-	Desc = L("antiVoidDesc"),
-	Value = combatConfig.antiVoid,
-	Callback = function(v)
-		if isSyncingUI then return end
-		setAntiVoidState(v == true)
-	end,
-})
-local antiVoidFloatMeta = addFloatingToggleForFeature(Utility, "antiVoid", "antiVoidToggle", function() return combatConfig.antiVoid end, setAntiVoidState, function() return antiVoidToggle end)
-
-hideVoidToggle = Utility:Toggle({
-	Title = L("hideVoidToggle"),
-	Desc = L("hideVoidDesc"),
-	Value = combatConfig.hideVoid,
-	Callback = function(v)
-		if isSyncingUI then return end
-		setHideVoidState(v == true)
-	end,
-})
-local hideVoidFloatMeta = addFloatingToggleForFeature(Utility, "hideVoid", "hideVoidToggle", function() return combatConfig.hideVoid end, setHideVoidState, function() return hideVoidToggle end)
-
-local function setInvisibleState(on)
-	invisWanted = (on == true)
-	if invisWanted then
-		enableInvisible()
-	else
-		disableInvisible()
-	end
-	refreshAllFloatingButtons()
-end
-
-invisibleToggle = Utility:Toggle({
-	Title = L("invisibleToggle"),
-	Desc = L("invisibleDesc"),
-	Value = invisWanted,
-	Callback = function(v)
-		if isSyncingUI then return end
-		setInvisibleState(v == true)
-	end,
-})
-local invisibleFloatMeta = addFloatingToggleForFeature(Utility, "invisible", "invisibleToggle", function() return invisWanted end, setInvisibleState, function() return invisibleToggle end)
-
-walkspeedToggle = Utility:Toggle({
-	Title = L("walkspeedToggle"),
-	Desc = L("walkspeedDesc"),
-	Value = walkspeedConfig.enabled,
-	Callback = function(v)
-		if isSyncingUI then return end
-		setWalkspeedEnabled(v == true)
-	end,
-})
-local walkspeedFloatMeta = addFloatingToggleForFeature(Utility, "walkspeed", "walkspeedToggle", function() return walkspeedConfig.enabled end, setWalkspeedEnabled, function() return walkspeedToggle end)
-
-walkspeedSlider = Utility:Slider({
-	Title = L("walkspeedSlider"),
-	Desc = L("walkspeedSliderDesc"),
-	Step = 1,
-	Value = { Min = 0, Max = 300, Default = walkspeedConfig.speed },
-	Callback = function(val)
-		walkspeedConfig.speed = math.clamp(tonumber(val) or 16, 0, 300)
-		if walkspeedConfig.enabled then
-			applyWalkspeedNow()
-		end
-	end,
-})
-
---========================================
--- TAB 6: KHÁC (MISC)
---========================================
-local Misc = Window:Tab({
-	Title = L("tabMisc"),
-	Icon = "layout-grid",
-})
-
-local secMisc = Misc:Section({
-	Title = L("secMisc"),
-	TextSize = 14,
-})
-
-local miscPara = Misc:Paragraph({
-	Title = L("miscTitle"),
-	Desc = L("miscPlaceholder"),
-	Image = "layout-grid",
-})
-
---========================================
--- TAB 7: CÀI ĐẶT (SETTINGS)
---========================================
-local Settings = Window:Tab({
-	Title = L("tabSettings"),
-	Icon = "settings",
-})
-
-local secConfig = Settings:Section({
-	Title = L("secConfig"),
-	TextSize = 14,
-})
-
-local function applyMenuScale(percent)
-	local clamped = math.clamp(tonumber(percent) or 100, 80, 110)
-	uiSettings.scalePercent = clamped
-	local factor = clamped / 100
-	pcall(function()
-		if Window.SetSize then
-			Window:SetSize(UDim2.fromOffset(math.floor(BASE_WIDTH * factor), math.floor(BASE_HEIGHT * factor)))
-		end
-		if Window.SetSideBarWidth then
-			Window:SetSideBarWidth(math.floor(BASE_SIDEBAR * factor))
-		end
-	end)
-end
-
-local function applyMenuTheme(themeKey)
-	local spec = THEMES[themeKey] or THEMES.purple
-	uiSettings.theme = themeKey
-	pcall(function()
-		if WindUI.SetTheme then
-			WindUI:SetTheme(spec.Name)
-		elseif Window.SetTheme then
-			Window:SetTheme(spec.Name)
-		end
-	end)
-	refreshAllFloatingButtons()
-end
-
-local themeCodeToLabel = {
-	purple = function() return L("themePurple") end,
-	emerald = function() return L("themeEmerald") end,
-	crimson = function() return L("themeCrimson") end,
-	ocean = function() return L("themeOcean") end,
-}
-
-local function labelToThemeCode(lbl)
-	if lbl == LOCALE.vi.themeEmerald or lbl == LOCALE.en.themeEmerald then return "emerald" end
-	if lbl == LOCALE.vi.themeCrimson or lbl == LOCALE.en.themeCrimson then return "crimson" end
-	if lbl == LOCALE.vi.themeOcean or lbl == LOCALE.en.themeOcean then return "ocean" end
-	return "purple"
-end
-
-local allFloatMetas = {
-	attackFloatMeta,
-	wallComboFloatMeta,
-	antiVoidFloatMeta,
-	hideVoidFloatMeta,
-	invisibleFloatMeta,
-	walkspeedFloatMeta,
-}
-
-local function applyLanguage(langCode)
-	uiSettings.language = (langCode == "en") and "en" or "vi"
-	isSyncingUI = true
-
-	pcall(function()
-		if Window.SetTitle then Window:SetTitle(L("windowTitle")) end
-		if Window.SetAuthor then Window:SetAuthor(L("windowAuthor")) end
-		if Info and Info.SetTitle then Info:SetTitle(L("tabInfo")) end
-		if Combat and Combat.SetTitle then Combat:SetTitle(L("tabCombat")) end
-		if TechHelp and TechHelp.SetTitle then TechHelp:SetTitle(L("tabTechHelp")) end
-		if Moveset and Moveset.SetTitle then Moveset:SetTitle(L("tabMoveset")) end
-		if Utility and Utility.SetTitle then Utility:SetTitle(L("tabUtility")) end
-		if Misc and Misc.SetTitle then Misc:SetTitle(L("tabMisc")) end
-		if Settings and Settings.SetTitle then Settings:SetTitle(L("tabSettings")) end
-
-		if secProfile and secProfile.SetTitle then secProfile:SetTitle(L("secProfile")) end
-		if avatarCard and avatarCard.Set then
-			avatarCard:Set({
-				Title = LocalPlayer.DisplayName .. " (@" .. LocalPlayer.Name .. ")",
-				Desc = formatProfileDesc(),
-			})
-		end
-		if secStatusEnv and secStatusEnv.SetTitle then secStatusEnv:SetTitle(L("secStatusEnv")) end
-		refreshStatusAndLighting()
-		if versionParagraph and versionParagraph.Set then
-			versionParagraph:Set({ Title = L("versionTitle"), Desc = L("versionDesc") })
-		end
-
-		if secCombat and secCombat.SetTitle then secCombat:SetTitle(L("secCombat")) end
-		if attackToggle and attackToggle.SetTitle then attackToggle:SetTitle(L("attackToggle")) end
-		if attackToggle and attackToggle.SetDesc then attackToggle:SetDesc(L("attackDesc")) end
-		if wallComboToggle and wallComboToggle.SetTitle then wallComboToggle:SetTitle(L("wallComboToggle")) end
-		if wallComboToggle and wallComboToggle.SetDesc then wallComboToggle:SetDesc(L("wallComboDesc")) end
-
-		if targetModeDropdown and targetModeDropdown.SetTitle then targetModeDropdown:SetTitle(L("targetModeDropdown")) end
-		if targetModeDropdown and targetModeDropdown.SetDesc then targetModeDropdown:SetDesc(L("targetModeDesc")) end
-		if targetModeDropdown and targetModeDropdown.Refresh then
-			targetModeDropdown:Refresh({ L("tmRandom"), L("tmNearest"), L("tmLock") })
-			targetModeDropdown:Select(targetModeCodeToLabel[combatConfig.targetMode]())
-		end
-
-		if lockListDropdown and lockListDropdown.SetTitle then lockListDropdown:SetTitle(L("lockListDropdown")) end
-		if lockListDropdown and lockListDropdown.SetDesc then lockListDropdown:SetDesc(L("lockListDesc")) end
-		if lockListDropdown and lockListDropdown.Refresh then
-			lockListDropdown:Refresh(getPlayerLockChoices())
-			lockListDropdown:Select(getSelectedPlayerLabels())
-		end
-
-		if attachModeDropdown and attachModeDropdown.SetTitle then attachModeDropdown:SetTitle(L("attachModeDropdown")) end
-		if attachModeDropdown and attachModeDropdown.SetDesc then attachModeDropdown:SetDesc(L("attachModeDesc")) end
-		if attachModeDropdown and attachModeDropdown.Refresh then
-			attachModeDropdown:Refresh({ L("amBehind"), L("amOrbit"), L("amDown") })
-			attachModeDropdown:Select(attachModeCodeToLabel[combatConfig.mode]())
-		end
-
-		if distanceSlider and distanceSlider.SetTitle then distanceSlider:SetTitle(L("distanceSlider")) end
-		if distanceSlider and distanceSlider.SetDesc then distanceSlider:SetDesc(L("distanceDesc")) end
-		if heightSlider and heightSlider.SetTitle then heightSlider:SetTitle(L("heightSlider")) end
-		if heightSlider and heightSlider.SetDesc then heightSlider:SetDesc(L("heightDesc")) end
-		if orbitSpeedSlider and orbitSpeedSlider.SetTitle then orbitSpeedSlider:SetTitle(L("orbitSpeedSlider")) end
-		if orbitSpeedSlider and orbitSpeedSlider.SetDesc then orbitSpeedSlider:SetDesc(L("orbitSpeedDesc")) end
-
-		if secTechHelp and secTechHelp.SetTitle then secTechHelp:SetTitle(L("secTechHelp")) end
-		if techHelpPara and techHelpPara.Set then techHelpPara:Set({ Title = L("techHelpTitle"), Desc = L("techHelpPlaceholder") }) end
-		if secMoveset and secMoveset.SetTitle then secMoveset:SetTitle(L("secMoveset")) end
-		if movesetPara and movesetPara.Set then movesetPara:Set({ Title = L("movesetTitle"), Desc = L("movesetPlaceholder") }) end
-		if secMisc and secMisc.SetTitle then secMisc:SetTitle(L("secMisc")) end
-		if miscPara and miscPara.Set then miscPara:Set({ Title = L("miscTitle"), Desc = L("miscPlaceholder") }) end
-
-		if secUtility and secUtility.SetTitle then secUtility:SetTitle(L("secUtility")) end
-		if antiVoidToggle and antiVoidToggle.SetTitle then antiVoidToggle:SetTitle(L("antiVoidToggle")) end
-		if antiVoidToggle and antiVoidToggle.SetDesc then antiVoidToggle:SetDesc(L("antiVoidDesc")) end
-		if hideVoidToggle and hideVoidToggle.SetTitle then hideVoidToggle:SetTitle(L("hideVoidToggle")) end
-		if hideVoidToggle and hideVoidToggle.SetDesc then hideVoidToggle:SetDesc(L("hideVoidDesc")) end
-		if invisibleToggle and invisibleToggle.SetTitle then invisibleToggle:SetTitle(L("invisibleToggle")) end
-		if invisibleToggle and invisibleToggle.SetDesc then invisibleToggle:SetDesc(L("invisibleDesc")) end
-		if walkspeedToggle and walkspeedToggle.SetTitle then walkspeedToggle:SetTitle(L("walkspeedToggle")) end
-		if walkspeedToggle and walkspeedToggle.SetDesc then walkspeedToggle:SetDesc(L("walkspeedDesc")) end
-		if walkspeedSlider and walkspeedSlider.SetTitle then walkspeedSlider:SetTitle(L("walkspeedSlider")) end
-		if walkspeedSlider and walkspeedSlider.SetDesc then walkspeedSlider:SetDesc(L("walkspeedSliderDesc")) end
-
-		for _, meta in ipairs(allFloatMetas) do
-			if meta and meta.floatToggle then
-				local featTitle = L(meta.nameKey)
-				if meta.floatToggle.SetTitle then
-					meta.floatToggle:SetTitle(string.format(L("floatTogglePrefix"), featTitle))
-				end
-				if meta.floatToggle.SetDesc then
-					meta.floatToggle:SetDesc(string.format(L("floatToggleDesc"), featTitle))
-				end
-			end
-		end
-
-		if secConfig and secConfig.SetTitle then secConfig:SetTitle(L("secConfig")) end
-		if autoLoadToggle and autoLoadToggle.SetTitle then autoLoadToggle:SetTitle(L("autoLoadToggle")) end
-		if autoLoadToggle and autoLoadToggle.SetDesc then autoLoadToggle:SetDesc(L("autoLoadDesc")) end
-		if saveConfigBtn and saveConfigBtn.SetTitle then saveConfigBtn:SetTitle(L("saveConfigBtn")) end
-		if saveConfigBtn and saveConfigBtn.SetDesc then saveConfigBtn:SetDesc(L("saveConfigDesc")) end
-		if loadConfigBtn and loadConfigBtn.SetTitle then loadConfigBtn:SetTitle(L("loadConfigBtn")) end
-		if loadConfigBtn and loadConfigBtn.SetDesc then loadConfigBtn:SetDesc(L("loadConfigDesc")) end
-		if resetConfigBtn and resetConfigBtn.SetTitle then resetConfigBtn:SetTitle(L("resetConfigBtn")) end
-		if resetConfigBtn and resetConfigBtn.SetDesc then resetConfigBtn:SetDesc(L("resetConfigDesc")) end
-
-		if secAppearance and secAppearance.SetTitle then secAppearance:SetTitle(L("secAppearance")) end
-		if themeDropdown and themeDropdown.SetTitle then themeDropdown:SetTitle(L("themeDropdown")) end
-		if themeDropdown and themeDropdown.SetDesc then themeDropdown:SetDesc(L("themeDesc")) end
-		if themeDropdown and themeDropdown.Refresh then
-			themeDropdown:Refresh({ L("themePurple"), L("themeEmerald"), L("themeCrimson"), L("themeOcean") })
-			themeDropdown:Select((themeCodeToLabel[uiSettings.theme] or themeCodeToLabel.purple)())
-		end
-		if scaleSlider and scaleSlider.SetTitle then scaleSlider:SetTitle(L("scaleSlider")) end
-		if scaleSlider and scaleSlider.SetDesc then scaleSlider:SetDesc(L("scaleDesc")) end
-
-		if secLanguage and secLanguage.SetTitle then secLanguage:SetTitle(L("secLanguage")) end
-		if languageDropdown and languageDropdown.SetTitle then languageDropdown:SetTitle(L("languageDropdown")) end
-		if languageDropdown and languageDropdown.SetDesc then languageDropdown:SetDesc(L("languageDesc")) end
-		if languageDropdown and languageDropdown.Refresh then
-			languageDropdown:Refresh({ L("langVi"), L("langEn") })
-			languageDropdown:Select(uiSettings.language == "en" and L("langEn") or L("langVi"))
-		end
-	end)
-
-	refreshAllFloatingButtons()
-	isSyncingUI = false
-end
-
-local function applyDecodedConfig(data, silent)
-	if type(data) ~= "table" then
-		if not silent then notify(L("windowTitle"), L("notifyNoConfig")) end
-		return false
-	end
-
-	if type(data.ui) == "table" then
-		if type(data.ui.autoLoadConfig) == "boolean" then
-			uiSettings.autoLoadConfig = data.ui.autoLoadConfig
-		end
-		if type(data.ui.scalePercent) == "number" then
-			uiSettings.scalePercent = math.clamp(data.ui.scalePercent, 80, 110)
-		end
-		if type(data.ui.theme) == "string" and THEMES[data.ui.theme] then
-			uiSettings.theme = data.ui.theme
-		end
-		if type(data.ui.language) == "string" and LOCALE[data.ui.language] then
-			uiSettings.language = data.ui.language
-		end
-	end
-
-	if type(data.combat) == "table" then
-		if type(data.combat.mode) == "string" then combatConfig.mode = data.combat.mode end
-		if type(data.combat.targetMode) == "string" then combatConfig.targetMode = data.combat.targetMode end
-		if type(data.combat.distance) == "number" then combatConfig.distance = math.clamp(data.combat.distance, 0, 50) end
-		if type(data.combat.height) == "number" then combatConfig.height = math.clamp(data.combat.height, -20, 20) end
-		if type(data.combat.orbitSpeed) == "number" then combatConfig.orbitSpeed = math.clamp(data.combat.orbitSpeed, 1, 30) end
-		if type(data.combat.autoNextTarget) == "boolean" then combatConfig.autoNextTarget = data.combat.autoNextTarget end
-		if type(data.combat.wallComboAnywhere) == "boolean" then combatConfig.wallComboAnywhere = data.combat.wallComboAnywhere end
-		if type(data.combat.antiVoid) == "boolean" then combatConfig.antiVoid = data.combat.antiVoid end
-		if type(data.combat.hideVoid) == "boolean" then combatConfig.hideVoid = data.combat.hideVoid end
-		if type(data.combat.enabled) == "boolean" then combatConfig.enabled = data.combat.enabled end
-		if type(data.combat.selectedUserIds) == "table" then
-			combatConfig.selectedUserIds = data.combat.selectedUserIds
-			syncLockedPlayersFromIds()
-		end
-	end
-
-	if type(data.walkspeed) == "table" then
-		if type(data.walkspeed.speed) == "number" then
-			walkspeedConfig.speed = math.clamp(data.walkspeed.speed, 0, 300)
-		end
-		if type(data.walkspeed.enabled) == "boolean" then
-			walkspeedConfig.enabled = data.walkspeed.enabled
-		end
-	end
-
-	if type(data.invisibleWanted) == "boolean" then
-		invisWanted = data.invisibleWanted
-	end
-
-	local visibleSet = {}
-	if type(data.visibleFloats) == "table" then
-		for _, k in ipairs(data.visibleFloats) do
-			visibleSet[tostring(k)] = true
-		end
-	end
-
-	applyLanguage(uiSettings.language)
-	applyMenuTheme(uiSettings.theme)
-	applyMenuScale(uiSettings.scalePercent)
-
-	isSyncingUI = true
-	pcall(function()
-		if autoLoadToggle and autoLoadToggle.Set then autoLoadToggle:Set(uiSettings.autoLoadConfig) end
-		if scaleSlider and scaleSlider.Set then scaleSlider:Set(uiSettings.scalePercent) end
-		if themeDropdown and themeDropdown.Select then themeDropdown:Select((themeCodeToLabel[uiSettings.theme] or themeCodeToLabel.purple)()) end
-		if languageDropdown and languageDropdown.Select then languageDropdown:Select(uiSettings.language == "en" and L("langEn") or L("langVi")) end
-
-		if attackToggle and attackToggle.Set then attackToggle:Set(combatConfig.enabled) end
-		if wallComboToggle and wallComboToggle.Set then wallComboToggle:Set(combatConfig.wallComboAnywhere) end
-		if distanceSlider and distanceSlider.Set then distanceSlider:Set(combatConfig.distance) end
-		if heightSlider and heightSlider.Set then heightSlider:Set(combatConfig.height) end
-		if orbitSpeedSlider and orbitSpeedSlider.Set then orbitSpeedSlider:Set(combatConfig.orbitSpeed) end
-		if targetModeDropdown and targetModeDropdown.Select then targetModeDropdown:Select(targetModeCodeToLabel[combatConfig.targetMode]()) end
-		if attachModeDropdown and attachModeDropdown.Select then attachModeDropdown:Select(attachModeCodeToLabel[combatConfig.mode]()) end
-		if lockListDropdown and lockListDropdown.Refresh then
-			lockListDropdown:Refresh(getPlayerLockChoices())
-			lockListDropdown:Select(getSelectedPlayerLabels())
-		end
-
-		if antiVoidToggle and antiVoidToggle.Set then antiVoidToggle:Set(combatConfig.antiVoid) end
-		if hideVoidToggle and hideVoidToggle.Set then hideVoidToggle:Set(combatConfig.hideVoid) end
-		if invisibleToggle and invisibleToggle.Set then invisibleToggle:Set(invisWanted) end
-		if walkspeedToggle and walkspeedToggle.Set then walkspeedToggle:Set(walkspeedConfig.enabled) end
-		if walkspeedSlider and walkspeedSlider.Set then walkspeedSlider:Set(walkspeedConfig.speed) end
-
-		for key, ctrl in pairs(floatToggleControllers) do
-			local shouldShow = visibleSet[key] == true
-			ctrl.controller.setVisible(shouldShow)
-			if ctrl.floatToggle and ctrl.floatToggle.Set then
-				ctrl.floatToggle:Set(shouldShow)
-			end
-		end
-	end)
-	isSyncingUI = false
-
-	setFallenLockState(combatConfig.antiVoid)
-	setHideVoidState(combatConfig.hideVoid)
-	if invisWanted then enableInvisible() else disableInvisible() end
-	if walkspeedConfig.enabled then applyWalkspeedNow() else restoreOriginalWalkspeed() end
-	if combatConfig.enabled then acquireNewTarget(true) else detach() end
-	refreshAllFloatingButtons()
-
-	if not silent then
-		notify(L("windowTitle"), L("notifyLoaded"))
-	end
-	return true
-end
-
-autoLoadToggle = Settings:Toggle({
-	Title = L("autoLoadToggle"),
-	Desc = L("autoLoadDesc"),
-	Value = uiSettings.autoLoadConfig,
-	Callback = function(v)
-		uiSettings.autoLoadConfig = (v == true)
-		writeSavedConfig(buildConfigPayload())
-	end,
-})
-
-saveConfigBtn = Settings:Button({
-	Title = L("saveConfigBtn"),
-	Desc = L("saveConfigDesc"),
-	Callback = function()
-		writeSavedConfig(buildConfigPayload())
-		notify(L("windowTitle"), L("notifySaved"))
-	end,
-})
-
-loadConfigBtn = Settings:Button({
-	Title = L("loadConfigBtn"),
-	Desc = L("loadConfigDesc"),
-	Callback = function()
-		local saved = readSavedConfig()
-		applyDecodedConfig(saved, false)
-	end,
-})
-
-resetConfigBtn = Settings:Button({
-	Title = L("resetConfigBtn"),
-	Desc = L("resetConfigDesc"),
-	Callback = function()
-		combatConfig.enabled = false
-		combatConfig.hideVoid = false
-		combatConfig.autoNextTarget = true
-		combatConfig.wallComboAnywhere = false
-		combatConfig.distance = 5
-		combatConfig.height = 1.5
-		combatConfig.antiVoid = true
-		combatConfig.mode = "behind"
-		combatConfig.targetMode = "random"
-		table.clear(combatConfig.selected)
-		table.clear(combatConfig.selectedUserIds)
-		combatConfig.orbitSpeed = 5
-
-		walkspeedConfig.enabled = false
-		walkspeedConfig.speed = 16
-		invisWanted = false
-
-		uiSettings.theme = "purple"
-		uiSettings.scalePercent = 100
-		uiSettings.language = "vi"
-
-		applyDecodedConfig({
-			combat = combatConfig,
-			walkspeed = walkspeedConfig,
-			invisibleWanted = false,
-			visibleFloats = {},
-			ui = uiSettings,
-		}, true)
-		writeSavedConfig(buildConfigPayload())
-		notify(L("windowTitle"), L("notifyReset"))
-	end,
-})
-
-Settings:Divider()
-
-secAppearance = Settings:Section({
-	Title = L("secAppearance"),
-	TextSize = 14,
-})
-
-themeDropdown = Settings:Dropdown({
-	Title = L("themeDropdown"),
-	Desc = L("themeDesc"),
-	Values = { L("themePurple"), L("themeEmerald"), L("themeCrimson"), L("themeOcean") },
-	Value = themeCodeToLabel[uiSettings.theme](),
-	Callback = function(selectedVal)
-		if isSyncingUI then return end
-		local chosen = type(selectedVal) == "table" and selectedVal[1] or selectedVal
-		applyMenuTheme(labelToThemeCode(chosen))
-	end,
-})
-
-scaleSlider = Settings:Slider({
-	Title = L("scaleSlider"),
-	Desc = L("scaleDesc"),
-	Step = 5,
-	Value = { Min = 80, Max = 110, Default = uiSettings.scalePercent },
-	Callback = function(val)
-		if isSyncingUI then return end
-		applyMenuScale(val)
-	end,
-})
-
-Settings:Divider()
-
-secLanguage = Settings:Section({
-	Title = L("secLanguage"),
-	TextSize = 14,
-})
-
-languageDropdown = Settings:Dropdown({
-	Title = L("languageDropdown"),
-	Desc = L("languageDesc"),
-	Values = { L("langVi"), L("langEn") },
-	Value = L("langVi"),
-	Callback = function(selectedVal)
-		if isSyncingUI then return end
-		local chosen = type(selectedVal) == "table" and selectedVal[1] or selectedVal
-		local nextLang = (chosen == LOCALE.en.langEn) and "en" or "vi"
-		applyLanguage(nextLang)
-		notify(L("windowTitle"), nextLang == "en" and L("notifyLangEn") or L("notifyLangVi"))
-	end,
-})
-
---========================================
--- ĐỒNG BỘ NGƯỜI CHƠI & TỰ TẢI CẤU HÌNH
---========================================
-local function refreshPlayerDropdowns()
-	syncLockedPlayersFromIds()
-	if lockListDropdown and lockListDropdown.Refresh then
-		isSyncingUI = true
-		pcall(function()
-			lockListDropdown:Refresh(getPlayerLockChoices())
-			lockListDropdown:Select(getSelectedPlayerLabels())
-		end)
-		isSyncingUI = false
-	end
-end
-
-Players.PlayerAdded:Connect(function()
-	task.wait(0.1)
-	refreshPlayerDropdowns()
-end)
-
-Players.PlayerRemoving:Connect(function(plr)
-	combatConfig.selected[plr] = nil
-	if plr == currentTargetPlayer then
-		currentTargetPlayer = nil
-		if combatConfig.enabled and combatConfig.autoNextTarget then
-			acquireNewTarget(true)
-		end
-	end
-	refreshPlayerDropdowns()
-end)
-
-local initialSaved = readSavedConfig()
-if initialSaved and type(initialSaved.ui) == "table" and initialSaved.ui.autoLoadConfig == true then
-	applyDecodedConfig(initialSaved, true)
-end
-
-Window:SelectTab(1)
