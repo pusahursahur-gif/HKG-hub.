@@ -9,6 +9,7 @@ local Lighting = game:GetService("Lighting")
 local Stats = game:GetService("Stats")
 local HttpService = game:GetService("HttpService")
 local CoreGui = game:GetService("CoreGui")
+local UserInputService = game:GetService("UserInputService")
 
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
 
@@ -210,7 +211,7 @@ local LOCALE = {
 		walkspeedSliderDesc = "Điều chỉnh giá trị Walkspeed (0 - 300)",
 
 		floatTogglePrefix = "Nút nổi: %s",
-		floatToggleDesc = "Hiển thị nút nổi bật/tắt cố định cho %s",
+		floatToggleDesc = "Hiển thị nút nổi bật/tắt kéo thả được cho %s",
 		onState = "BẬT",
 		offState = "TẮT",
 
@@ -324,7 +325,7 @@ local LOCALE = {
 		walkspeedSliderDesc = "Adjust Walkspeed value (0 - 300)",
 
 		floatTogglePrefix = "Float Button: %s",
-		floatToggleDesc = "Show a fixed toggle button for %s",
+		floatToggleDesc = "Show a draggable toggle button for %s",
 		onState = "ON",
 		offState = "OFF",
 
@@ -402,7 +403,7 @@ local function notify(titleText, contentText)
 end
 
 --========================================
--- HỆ THỐNG NÚT NỔI CỐ ĐỊNH (KHÔNG DRAG)
+-- HỆ THỐNG NÚT NỔI MƯỢT MÀ (MOBILE + PC)
 --========================================
 pcall(function()
 	if CoreGui:FindFirstChild("HKG_FloatingFeatureButtons_V2") then
@@ -435,6 +436,86 @@ local function getCurrentThemePalette()
 		sub = spec.TextSecondary,
 		border = spec.Border,
 	}
+end
+
+local function clampFrameToViewport(frame)
+	local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize
+	if not vp or vp.X <= 0 or vp.Y <= 0 then return end
+	local w = frame.AbsoluteSize.X > 0 and frame.AbsoluteSize.X or 152
+	local h = frame.AbsoluteSize.Y > 0 and frame.AbsoluteSize.Y or 38
+	local maxX = math.max(8, vp.X - w - 8)
+	local maxY = math.max(8, vp.Y - h - 8)
+	local x = math.clamp(frame.Position.X.Offset, 8, maxX)
+	local y = math.clamp(frame.Position.Y.Offset, 8, maxY)
+	frame.Position = UDim2.fromOffset(x, y)
+end
+
+local function bindSmoothDragAndClick(frame, clickTarget, onTapCallback)
+	local activeInput = nil
+	local dragging = false
+	local movedBeyondThreshold = false
+	local dragStartPos = Vector2.zero
+	local frameStartOffset = Vector2.zero
+	local DRAG_THRESHOLD = 6
+
+	local function beginDrag(input)
+		if activeInput ~= nil then return end
+		if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then
+			return
+		end
+		activeInput = input
+		dragging = true
+		movedBeyondThreshold = false
+		dragStartPos = Vector2.new(input.Position.X, input.Position.Y)
+		frameStartOffset = Vector2.new(frame.Position.X.Offset, frame.Position.Y.Offset)
+	end
+
+	local function updateDrag(input)
+		if not dragging or input ~= activeInput then return end
+		local curPos = Vector2.new(input.Position.X, input.Position.Y)
+		local delta = curPos - dragStartPos
+		if delta.Magnitude >= DRAG_THRESHOLD then
+			movedBeyondThreshold = true
+		end
+		if movedBeyondThreshold then
+			frame.Position = UDim2.fromOffset(
+				frameStartOffset.X + delta.X,
+				frameStartOffset.Y + delta.Y
+			)
+		end
+	end
+
+	local function endDrag(input)
+		if input ~= activeInput then return end
+		local wasTap = dragging and (not movedBeyondThreshold)
+		activeInput = nil
+		dragging = false
+		if movedBeyondThreshold then
+			clampFrameToViewport(frame)
+		end
+		movedBeyondThreshold = false
+		if wasTap and type(onTapCallback) == "function" then
+			onTapCallback()
+		end
+	end
+
+	frame.InputBegan:Connect(beginDrag)
+	clickTarget.InputBegan:Connect(beginDrag)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if input == activeInput and (
+			input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch
+		) then
+			updateDrag(input)
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if input == activeInput then
+			endDrag(input)
+		end
+	end)
 end
 
 local function applyFloatingThemeStyle(entry)
@@ -478,10 +559,8 @@ local function registerFloatingFeature(key, getNameFn, getActiveFn, setActiveFn)
 	local frame = Instance.new("Frame")
 	frame.Name = "Float_" .. key
 	frame.Size = UDim2.fromOffset(152, 38)
-	frame.Position = UDim2.new(
-		0,
+	frame.Position = UDim2.fromOffset(
 		24 + ((idx - 1) % 3) * 160,
-		0,
 		110 + math.floor(((idx - 1) % 5) / 3) * 46
 	)
 	frame.Visible = false
@@ -536,6 +615,7 @@ local function registerFloatingFeature(key, getNameFn, getActiveFn, setActiveFn)
 	clickBtn.BackgroundTransparency = 1
 	clickBtn.Text = ""
 	clickBtn.AutoButtonColor = false
+	clickBtn.Active = true
 	clickBtn.Parent = frame
 
 	local entry = {
@@ -550,7 +630,7 @@ local function registerFloatingFeature(key, getNameFn, getActiveFn, setActiveFn)
 		shown = false,
 	}
 
-	clickBtn.MouseButton1Click:Connect(function()
+	bindSmoothDragAndClick(frame, clickBtn, function()
 		local nextVal = not entry.getActive()
 		entry.setActive(nextVal)
 		refreshFloatingEntryText(entry)
@@ -563,6 +643,9 @@ local function registerFloatingFeature(key, getNameFn, getActiveFn, setActiveFn)
 		setVisible = function(vis)
 			entry.shown = (vis == true)
 			frame.Visible = entry.shown
+			if entry.shown then
+				clampFrameToViewport(frame)
+			end
 			refreshFloatingEntryText(entry)
 		end,
 		isVisible = function()
