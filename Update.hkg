@@ -9,7 +9,6 @@ local Lighting = game:GetService("Lighting")
 local Stats = game:GetService("Stats")
 local HttpService = game:GetService("HttpService")
 local CoreGui = game:GetService("CoreGui")
-local UserInputService = game:GetService("UserInputService")
 
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
 
@@ -74,7 +73,7 @@ local walkspeedConfig = {
 local uiSettings = {
 	language = "vi", -- "vi" | "en"
 	theme = "purple", -- "purple" | "emerald" | "crimson" | "ocean"
-	scalePercent = 100, -- 75 .. 135
+	scalePercent = 100, -- 80 .. 110 (mặc định 100 vừa chuẩn)
 	autoLoadConfig = true
 }
 
@@ -137,13 +136,13 @@ local LOCALE = {
 	vi = {
 		windowTitle = "HKG Official",
 		windowAuthor = "Version 2",
-		tabInfo = "Thông tin",
-		tabCombat = "Chiến đấu",
-		tabTechHelp = "Kỹ năng & Hỗ trợ",
-		tabMoveset = "Trang phục & Chiêu thức",
-		tabUtility = "Tiện ích",
-		tabMisc = "Khác",
-		tabSettings = "Cài đặt",
+		tabInfo = "Thông tin (Info)",
+		tabCombat = "Tấn công (Attack)",
+		tabTechHelp = "Kỹ năng & Hỗ trợ (Tech & Help)",
+		tabMoveset = "Trang phục & Chiêu thức (Moveset)",
+		tabUtility = "Tiện ích (Utility)",
+		tabMisc = "Khác (Misc)",
+		tabSettings = "Cài đặt (Settings)",
 
 		secProfile = "Hồ sơ người chơi",
 		profileDesc = "ID: %d • Tuổi tài khoản: %d ngày • Gói: %s",
@@ -163,9 +162,9 @@ local LOCALE = {
 		versionTitle = "Phiên bản",
 		versionDesc = "HKG Official • Version 2",
 
-		secCombat = "Chiến đấu",
+		secCombat = "Tấn công",
 		attackToggle = "Attack",
-		attackDesc = "Bám mục tiêu và hỗ trợ tấn công",
+		attackDesc = "Bám mục tiêu, hỗ trợ tấn công và tự chuyển mục tiêu khi mục tiêu rời/hết máu",
 		wallComboToggle = "Wall combo anywhere",
 		wallComboDesc = "Kích hoạt Wall Combo ở mọi vị trí",
 		targetModeDropdown = "Chế độ chọn mục tiêu",
@@ -181,8 +180,6 @@ local LOCALE = {
 		amBehind = "Sau lưng",
 		amOrbit = "Xoay quanh",
 		amDown = "Bên dưới",
-		autoNextToggle = "Tự động chuyển mục tiêu",
-		autoNextDesc = "Tự chuyển sang mục tiêu hợp lệ tiếp theo",
 		distanceSlider = "Khoảng cách",
 		distanceDesc = "Khoảng cách bám tính theo studs",
 		heightSlider = "Độ cao",
@@ -213,7 +210,7 @@ local LOCALE = {
 		walkspeedSliderDesc = "Điều chỉnh giá trị Walkspeed (0 - 300)",
 
 		floatTogglePrefix = "Nút nổi: %s",
-		floatToggleDesc = "Hiển thị nút nổi bật/tắt riêng cho chức năng %s",
+		floatToggleDesc = "Hiển thị nút nổi bật/tắt cố định cho %s",
 		onState = "BẬT",
 		offState = "TẮT",
 
@@ -235,7 +232,7 @@ local LOCALE = {
 		themeCrimson = "Hồng ngọc",
 		themeOcean = "Xanh đại dương",
 		scaleSlider = "Độ to nhỏ menu (%)",
-		scaleDesc = "Chỉnh kích thước cửa sổ giao diện",
+		scaleDesc = "Chỉnh kích thước cửa sổ vừa chuẩn mặc định (80% - 110%)",
 
 		secLanguage = "Ngôn ngữ",
 		languageDropdown = "Ngôn ngữ giao diện",
@@ -253,13 +250,13 @@ local LOCALE = {
 	en = {
 		windowTitle = "HKG Official",
 		windowAuthor = "Version 2",
-		tabInfo = "Info",
-		tabCombat = "Combat",
-		tabTechHelp = "Tech & Help",
-		tabMoveset = "Moveset",
-		tabUtility = "Utility",
-		tabMisc = "Misc",
-		tabSettings = "Settings",
+		tabInfo = "Info (Thông tin)",
+		tabCombat = "Attack (Tấn công)",
+		tabTechHelp = "Tech & Help (Kỹ năng & Hỗ trợ)",
+		tabMoveset = "Moveset (Trang phục & Chiêu thức)",
+		tabUtility = "Utility (Tiện ích)",
+		tabMisc = "Misc (Khác)",
+		tabSettings = "Settings (Cài đặt)",
 
 		secProfile = "Player Profile",
 		profileDesc = "ID: %d • Account Age: %d days • Membership: %s",
@@ -279,9 +276,9 @@ local LOCALE = {
 		versionTitle = "Version",
 		versionDesc = "HKG Official • Version 2",
 
-		secCombat = "Combat",
+		secCombat = "Attack",
 		attackToggle = "Attack",
-		attackDesc = "Follow target and assist attacks",
+		attackDesc = "Follow target, assist attack, and auto-switch when target leaves/dies",
 		wallComboToggle = "Wall combo anywhere",
 		wallComboDesc = "Trigger Wall Combo from any position",
 		targetModeDropdown = "Target Mode",
@@ -297,8 +294,6 @@ local LOCALE = {
 		amBehind = "Behind",
 		amOrbit = "Orbit",
 		amDown = "Down",
-		autoNextToggle = "Auto Next Target",
-		autoNextDesc = "Automatically switch to the next valid target",
 		distanceSlider = "Distance",
 		distanceDesc = "Attach distance in studs",
 		heightSlider = "Height",
@@ -329,7 +324,7 @@ local LOCALE = {
 		walkspeedSliderDesc = "Adjust Walkspeed value (0 - 300)",
 
 		floatTogglePrefix = "Float Button: %s",
-		floatToggleDesc = "Show a floating toggle button for %s",
+		floatToggleDesc = "Show a fixed toggle button for %s",
 		onState = "ON",
 		offState = "OFF",
 
@@ -351,7 +346,7 @@ local LOCALE = {
 		themeCrimson = "Crimson Dark",
 		themeOcean = "Ocean Dark",
 		scaleSlider = "Menu Size (%)",
-		scaleDesc = "Adjust window dimensions",
+		scaleDesc = "Adjust standard window dimensions (80% - 110%)",
 
 		secLanguage = "Language",
 		languageDropdown = "Interface Language",
@@ -376,6 +371,10 @@ end
 --========================================
 -- KHỞI TẠO CỬA SỔ WINDUI
 --========================================
+local BASE_WIDTH = 640
+local BASE_HEIGHT = 470
+local BASE_SIDEBAR = 196
+
 local Window = WindUI:CreateWindow({
 	Title = "HKG Official",
 	Icon = LOGO_ASSET_ID,
@@ -384,8 +383,8 @@ local Window = WindUI:CreateWindow({
 	Theme = THEMES[uiSettings.theme].Name,
 	Transparent = true,
 	Resizable = true,
-	SideBarWidth = 196,
-	Size = UDim2.fromOffset(640, 470),
+	SideBarWidth = BASE_SIDEBAR,
+	Size = UDim2.fromOffset(BASE_WIDTH, BASE_HEIGHT),
 	HideSearchBar = true,
 	Acrylic = true,
 })
@@ -403,7 +402,7 @@ local function notify(titleText, contentText)
 end
 
 --========================================
--- HỆ THỐNG NÚT NỔI CHO MỌI CHỨC NĂNG
+-- HỆ THỐNG NÚT NỔI CỐ ĐỊNH (KHÔNG DRAG)
 --========================================
 pcall(function()
 	if CoreGui:FindFirstChild("HKG_FloatingFeatureButtons_V2") then
@@ -436,37 +435,6 @@ local function getCurrentThemePalette()
 		sub = spec.TextSecondary,
 		border = spec.Border,
 	}
-end
-
-local function makeFloatingDraggable(frame)
-	local dragging = false
-	local dragStart = nil
-	local startPos = nil
-
-	frame.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			dragging = true
-			dragStart = input.Position
-			startPos = frame.Position
-			input.Changed:Connect(function()
-				if input.UserInputState == Enum.UserInputState.End then
-					dragging = false
-				end
-			end)
-		end
-	end)
-
-	UserInputService.InputChanged:Connect(function(input)
-		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-			local delta = input.Position - dragStart
-			frame.Position = UDim2.new(
-				startPos.X.Scale,
-				startPos.X.Offset + delta.X,
-				startPos.Y.Scale,
-				startPos.Y.Offset + delta.Y
-			)
-		end
-	end)
 end
 
 local function applyFloatingThemeStyle(entry)
@@ -570,8 +538,6 @@ local function registerFloatingFeature(key, getNameFn, getActiveFn, setActiveFn)
 	clickBtn.AutoButtonColor = false
 	clickBtn.Parent = frame
 
-	makeFloatingDraggable(frame)
-
 	local entry = {
 		key = key,
 		frame = frame,
@@ -624,7 +590,7 @@ local invisWanted = false
 local autoLoadToggle, saveConfigBtn, loadConfigBtn, resetConfigBtn
 local scaleSlider, themeDropdown, languageDropdown
 local attackToggle, wallComboToggle, targetModeDropdown, lockListDropdown, attachModeDropdown
-local autoNextToggle, distanceSlider, heightSlider, orbitSpeedSlider
+local distanceSlider, heightSlider, orbitSpeedSlider
 local antiVoidToggle, hideVoidToggle, invisibleToggle, walkspeedToggle, walkspeedSlider
 
 local function collectVisibleFloats()
@@ -1117,6 +1083,7 @@ local function acquireNewTarget(force)
 	return currentTargetPlayer
 end
 
+-- Logic tự động chuyển mục tiêu tích hợp trực tiếp vào Attack
 task.spawn(function()
 	while task.wait(0.12) do
 		if combatConfig.enabled then
@@ -1669,7 +1636,7 @@ task.spawn(function()
 end)
 
 --========================================
--- TAB 2: CHIẾN ĐẤU (COMBAT)
+-- TAB 2: TẤN CÔNG (ATTACK)
 --========================================
 local Combat = Window:Tab({
 	Title = L("tabCombat"),
@@ -1865,22 +1832,6 @@ attachModeDropdown = Combat:Dropdown({
 	end,
 })
 
-local function setAutoNextState(on)
-	combatConfig.autoNextTarget = (on == true)
-	refreshAllFloatingButtons()
-end
-
-autoNextToggle = Combat:Toggle({
-	Title = L("autoNextToggle"),
-	Desc = L("autoNextDesc"),
-	Value = combatConfig.autoNextTarget,
-	Callback = function(v)
-		if isSyncingUI then return end
-		setAutoNextState(v == true)
-	end,
-})
-local autoNextFloatMeta = addFloatingToggleForFeature(Combat, "autoNext", "autoNextToggle", function() return combatConfig.autoNextTarget end, setAutoNextState, function() return autoNextToggle end)
-
 distanceSlider = Combat:Slider({
 	Title = L("distanceSlider"),
 	Desc = L("distanceDesc"),
@@ -2070,15 +2021,15 @@ local secConfig = Settings:Section({
 })
 
 local function applyMenuScale(percent)
-	local clamped = math.clamp(tonumber(percent) or 100, 75, 135)
+	local clamped = math.clamp(tonumber(percent) or 100, 80, 110)
 	uiSettings.scalePercent = clamped
 	local factor = clamped / 100
 	pcall(function()
 		if Window.SetSize then
-			Window:SetSize(UDim2.fromOffset(math.floor(640 * factor), math.floor(470 * factor)))
+			Window:SetSize(UDim2.fromOffset(math.floor(BASE_WIDTH * factor), math.floor(BASE_HEIGHT * factor)))
 		end
 		if Window.SetSideBarWidth then
-			Window:SetSideBarWidth(math.floor(196 * factor))
+			Window:SetSideBarWidth(math.floor(BASE_SIDEBAR * factor))
 		end
 	end)
 end
@@ -2113,7 +2064,6 @@ end
 local allFloatMetas = {
 	attackFloatMeta,
 	wallComboFloatMeta,
-	autoNextFloatMeta,
 	antiVoidFloatMeta,
 	hideVoidFloatMeta,
 	invisibleFloatMeta,
@@ -2175,8 +2125,6 @@ local function applyLanguage(langCode)
 			attachModeDropdown:Select(attachModeCodeToLabel[combatConfig.mode]())
 		end
 
-		if autoNextToggle and autoNextToggle.SetTitle then autoNextToggle:SetTitle(L("autoNextToggle")) end
-		if autoNextToggle and autoNextToggle.SetDesc then autoNextToggle:SetDesc(L("autoNextDesc")) end
 		if distanceSlider and distanceSlider.SetTitle then distanceSlider:SetTitle(L("distanceSlider")) end
 		if distanceSlider and distanceSlider.SetDesc then distanceSlider:SetDesc(L("distanceDesc")) end
 		if heightSlider and heightSlider.SetTitle then heightSlider:SetTitle(L("heightSlider")) end
@@ -2259,7 +2207,7 @@ local function applyDecodedConfig(data, silent)
 			uiSettings.autoLoadConfig = data.ui.autoLoadConfig
 		end
 		if type(data.ui.scalePercent) == "number" then
-			uiSettings.scalePercent = math.clamp(data.ui.scalePercent, 75, 135)
+			uiSettings.scalePercent = math.clamp(data.ui.scalePercent, 80, 110)
 		end
 		if type(data.ui.theme) == "string" and THEMES[data.ui.theme] then
 			uiSettings.theme = data.ui.theme
@@ -2319,7 +2267,6 @@ local function applyDecodedConfig(data, silent)
 
 		if attackToggle and attackToggle.Set then attackToggle:Set(combatConfig.enabled) end
 		if wallComboToggle and wallComboToggle.Set then wallComboToggle:Set(combatConfig.wallComboAnywhere) end
-		if autoNextToggle and autoNextToggle.Set then autoNextToggle:Set(combatConfig.autoNextTarget) end
 		if distanceSlider and distanceSlider.Set then distanceSlider:Set(combatConfig.distance) end
 		if heightSlider and heightSlider.Set then heightSlider:Set(combatConfig.height) end
 		if orbitSpeedSlider and orbitSpeedSlider.Set then orbitSpeedSlider:Set(combatConfig.orbitSpeed) end
@@ -2447,7 +2394,7 @@ scaleSlider = Settings:Slider({
 	Title = L("scaleSlider"),
 	Desc = L("scaleDesc"),
 	Step = 5,
-	Value = { Min = 75, Max = 135, Default = uiSettings.scalePercent },
+	Value = { Min = 80, Max = 110, Default = uiSettings.scalePercent },
 	Callback = function(val)
 		if isSyncingUI then return end
 		applyMenuScale(val)
