@@ -8,6 +8,8 @@ local RunService = game:GetService("RunService")
 local Lighting = game:GetService("Lighting")
 local Stats = game:GetService("Stats")
 local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
+local UserInputService = game:GetService("UserInputService")
 
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
 
@@ -133,6 +135,7 @@ end
 
 local LOCALE = {
 	vi = {
+		windowTitle = "HKG Official",
 		windowAuthor = "Version 2",
 		tabInfo = "Thông tin",
 		tabCombat = "Chiến đấu",
@@ -188,10 +191,13 @@ local LOCALE = {
 		orbitSpeedDesc = "Tốc độ quay quanh khi dùng chế độ Xoay quanh",
 
 		secTechHelp = "Kỹ năng & Hỗ trợ",
+		techHelpTitle = "Kỹ năng & Hỗ trợ",
 		techHelpPlaceholder = "Đang sẵn sàng cho các chức năng kỹ năng & hỗ trợ",
 		secMoveset = "Trang phục & Chiêu thức",
+		movesetTitle = "Trang phục & Chiêu thức",
 		movesetPlaceholder = "Đang sẵn sàng cho các chức năng trang phục & chiêu thức",
 		secMisc = "Khác",
+		miscTitle = "Khác",
 		miscPlaceholder = "Đang sẵn sàng cho các tiện ích mở rộng khác",
 
 		secUtility = "Tiện ích",
@@ -205,6 +211,11 @@ local LOCALE = {
 		walkspeedDesc = "Ghi đè tốc độ di chuyển của nhân vật",
 		walkspeedSlider = "Tốc độ di chuyển",
 		walkspeedSliderDesc = "Điều chỉnh giá trị Walkspeed (0 - 300)",
+
+		floatTogglePrefix = "Nút nổi: %s",
+		floatToggleDesc = "Hiển thị nút nổi bật/tắt riêng cho chức năng %s",
+		onState = "BẬT",
+		offState = "TẮT",
 
 		secConfig = "Cấu hình lưu & tải",
 		autoLoadToggle = "Tự động tải cấu hình",
@@ -240,6 +251,7 @@ local LOCALE = {
 		notifyLangEn = "Switched interface language to English.",
 	},
 	en = {
+		windowTitle = "HKG Official",
 		windowAuthor = "Version 2",
 		tabInfo = "Info",
 		tabCombat = "Combat",
@@ -295,10 +307,13 @@ local LOCALE = {
 		orbitSpeedDesc = "Rotation speed when using Orbit mode",
 
 		secTechHelp = "Tech & Help",
+		techHelpTitle = "Tech & Help",
 		techHelpPlaceholder = "Ready for tech and help features",
 		secMoveset = "Moveset",
+		movesetTitle = "Moveset",
 		movesetPlaceholder = "Ready for moveset features",
 		secMisc = "Misc",
+		miscTitle = "Misc",
 		miscPlaceholder = "Ready for miscellaneous utilities",
 
 		secUtility = "Utility",
@@ -312,6 +327,11 @@ local LOCALE = {
 		walkspeedDesc = "Override character movement speed",
 		walkspeedSlider = "Movement Speed",
 		walkspeedSliderDesc = "Adjust Walkspeed value (0 - 300)",
+
+		floatTogglePrefix = "Float Button: %s",
+		floatToggleDesc = "Show a floating toggle button for %s",
+		onState = "ON",
+		offState = "OFF",
 
 		secConfig = "Config Save & Load",
 		autoLoadToggle = "Auto Load Config",
@@ -383,10 +403,239 @@ local function notify(titleText, contentText)
 end
 
 --========================================
+-- HỆ THỐNG NÚT NỔI CHO MỌI CHỨC NĂNG
+--========================================
+pcall(function()
+	if CoreGui:FindFirstChild("HKG_FloatingFeatureButtons_V2") then
+		CoreGui.HKG_FloatingFeatureButtons_V2:Destroy()
+	end
+end)
+
+local floatGui = Instance.new("ScreenGui")
+floatGui.Name = "HKG_FloatingFeatureButtons_V2"
+floatGui.ResetOnSpawn = false
+floatGui.IgnoreGuiInset = true
+floatGui.DisplayOrder = 120
+pcall(function() floatGui.Parent = CoreGui end)
+if not floatGui.Parent then
+	floatGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local floatRegistry = {}
+local floatIndexCounter = 0
+
+local function getCurrentThemePalette()
+	local spec = THEMES[uiSettings.theme] or THEMES.purple
+	return {
+		bg = spec.Background,
+		surface = spec.Surface,
+		secondary = spec.Secondary,
+		accent = spec.Accent,
+		primary = spec.Primary,
+		text = spec.Text,
+		sub = spec.TextSecondary,
+		border = spec.Border,
+	}
+end
+
+local function makeFloatingDraggable(frame)
+	local dragging = false
+	local dragStart = nil
+	local startPos = nil
+
+	frame.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = frame.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - dragStart
+			frame.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
+	end)
+end
+
+local function applyFloatingThemeStyle(entry)
+	if not entry or not entry.frame or not entry.frame.Parent then return end
+	local pal = getCurrentThemePalette()
+	local active = entry.getActive()
+
+	entry.frame.BackgroundColor3 = active and pal.secondary or pal.surface
+	entry.frame.BackgroundTransparency = active and 0.14 or 0.24
+	if entry.stroke then
+		entry.stroke.Color = active and pal.primary or pal.border
+		entry.stroke.Transparency = active and 0.15 or 0.35
+	end
+	if entry.badge then
+		entry.badge.BackgroundColor3 = active and pal.accent or pal.bg
+		entry.badge.BackgroundTransparency = active and 0.15 or 0.35
+		entry.badge.TextColor3 = active and Color3.fromRGB(255, 255, 255) or pal.sub
+	end
+	if entry.titleLabel then
+		entry.titleLabel.TextColor3 = active and pal.text or pal.sub
+	end
+end
+
+local function refreshFloatingEntryText(entry)
+	if not entry or not entry.frame or not entry.frame.Parent then return end
+	local active = entry.getActive()
+	local labelText = entry.getName()
+	if entry.titleLabel then
+		entry.titleLabel.Text = labelText
+	end
+	if entry.badge then
+		entry.badge.Text = active and L("onState") or L("offState")
+	end
+	applyFloatingThemeStyle(entry)
+end
+
+local function registerFloatingFeature(key, getNameFn, getActiveFn, setActiveFn)
+	floatIndexCounter += 1
+	local idx = floatIndexCounter
+
+	local frame = Instance.new("Frame")
+	frame.Name = "Float_" .. key
+	frame.Size = UDim2.fromOffset(152, 38)
+	frame.Position = UDim2.new(
+		0,
+		24 + ((idx - 1) % 3) * 160,
+		0,
+		110 + math.floor(((idx - 1) % 5) / 3) * 46
+	)
+	frame.Visible = false
+	frame.Active = true
+	frame.BorderSizePixel = 0
+	frame.Parent = floatGui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 10)
+	corner.Parent = frame
+
+	local uiStroke = Instance.new("UIStroke")
+	uiStroke.Thickness = 1.3
+	uiStroke.Parent = frame
+
+	local logoImg = Instance.new("ImageLabel")
+	logoImg.Size = UDim2.fromOffset(20, 20)
+	logoImg.Position = UDim2.fromOffset(8, 9)
+	logoImg.BackgroundTransparency = 1
+	logoImg.Image = LOGO_ASSET_ID
+	logoImg.ScaleType = Enum.ScaleType.Fit
+	logoImg.Parent = frame
+
+	local logoCorner = Instance.new("UICorner")
+	logoCorner.CornerRadius = UDim.new(0, 5)
+	logoCorner.Parent = logoImg
+
+	local titleLabel = Instance.new("TextLabel")
+	titleLabel.Size = UDim2.new(1, -72, 1, 0)
+	titleLabel.Position = UDim2.fromOffset(33, 0)
+	titleLabel.BackgroundTransparency = 1
+	titleLabel.Font = Enum.Font.GothamBold
+	titleLabel.TextSize = 10
+	titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+	titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
+	titleLabel.Parent = frame
+
+	local badge = Instance.new("TextLabel")
+	badge.Size = UDim2.fromOffset(34, 22)
+	badge.Position = UDim2.new(1, -40, 0.5, -11)
+	badge.Font = Enum.Font.GothamBlack
+	badge.TextSize = 9
+	badge.BorderSizePixel = 0
+	badge.Parent = frame
+
+	local badgeCorner = Instance.new("UICorner")
+	badgeCorner.CornerRadius = UDim.new(0, 6)
+	badgeCorner.Parent = badge
+
+	local clickBtn = Instance.new("TextButton")
+	clickBtn.Size = UDim2.fromScale(1, 1)
+	clickBtn.BackgroundTransparency = 1
+	clickBtn.Text = ""
+	clickBtn.AutoButtonColor = false
+	clickBtn.Parent = frame
+
+	makeFloatingDraggable(frame)
+
+	local entry = {
+		key = key,
+		frame = frame,
+		stroke = uiStroke,
+		titleLabel = titleLabel,
+		badge = badge,
+		getName = getNameFn,
+		getActive = getActiveFn,
+		setActive = setActiveFn,
+		shown = false,
+	}
+
+	clickBtn.MouseButton1Click:Connect(function()
+		local nextVal = not entry.getActive()
+		entry.setActive(nextVal)
+		refreshFloatingEntryText(entry)
+	end)
+
+	floatRegistry[key] = entry
+	refreshFloatingEntryText(entry)
+
+	return {
+		setVisible = function(vis)
+			entry.shown = (vis == true)
+			frame.Visible = entry.shown
+			refreshFloatingEntryText(entry)
+		end,
+		isVisible = function()
+			return entry.shown
+		end,
+		sync = function()
+			refreshFloatingEntryText(entry)
+		end,
+	}
+end
+
+local function refreshAllFloatingButtons()
+	for _, entry in pairs(floatRegistry) do
+		refreshFloatingEntryText(entry)
+	end
+end
+
+--========================================
 -- LƯU & TẢI CẤU HÌNH (CONFIG)
 --========================================
 local CONFIG_FILE_PATH = "HKG_Official_V2/config_v2.json"
 local memoryConfigStore = nil
+local invisWanted = false
+
+local autoLoadToggle, saveConfigBtn, loadConfigBtn, resetConfigBtn
+local scaleSlider, themeDropdown, languageDropdown
+local attackToggle, wallComboToggle, targetModeDropdown, lockListDropdown, attachModeDropdown
+local autoNextToggle, distanceSlider, heightSlider, orbitSpeedSlider
+local antiVoidToggle, hideVoidToggle, invisibleToggle, walkspeedToggle, walkspeedSlider
+
+local function collectVisibleFloats()
+	local list = {}
+	for key, entry in pairs(floatRegistry) do
+		if entry.shown then
+			table.insert(list, key)
+		end
+	end
+	return list
+end
 
 local function buildConfigPayload()
 	local lockedIds = {}
@@ -419,7 +668,8 @@ local function buildConfigPayload()
 			enabled = walkspeedConfig.enabled,
 			speed = walkspeedConfig.speed,
 		},
-		invisibleWanted = false,
+		invisibleWanted = invisWanted,
+		visibleFloats = collectVisibleFloats(),
 		ui = {
 			language = uiSettings.language,
 			theme = uiSettings.theme,
@@ -572,16 +822,56 @@ LocalPlayer.CharacterAdded:Connect(function(newChar)
 	hookWallComboCharacter(newChar)
 end)
 
+-- Walkspeed: ghi nhận tốc độ gốc và trả lại đúng tốc độ gốc khi tắt
+local baseSpeedByHum = setmetatable({}, { __mode = "k" })
 local walkspeedHumConn = nil
+
+local function captureBaseWalkspeed(hum)
+	if not hum then return end
+	if not baseSpeedByHum[hum] then
+		local sp = hum.WalkSpeed
+		if type(sp) == "number" and sp > 0 then
+			baseSpeedByHum[hum] = sp
+		else
+			baseSpeedByHum[hum] = 16
+		end
+	end
+end
+
 local function applyWalkspeedNow()
-	if not walkspeedConfig.enabled then return end
 	local hum = getCharHum(LocalPlayer.Character)
-	if hum and hum.Health > 0 then
+	if not hum or hum.Health <= 0 then return end
+	captureBaseWalkspeed(hum)
+
+	if walkspeedConfig.enabled then
 		local targetSpeed = math.clamp(tonumber(walkspeedConfig.speed) or 16, 0, 300)
 		if hum.WalkSpeed ~= targetSpeed then
 			hum.WalkSpeed = targetSpeed
 		end
 	end
+end
+
+local function restoreOriginalWalkspeed()
+	local hum = getCharHum(LocalPlayer.Character)
+	if not hum then return end
+	local orig = baseSpeedByHum[hum]
+	if type(orig) ~= "number" or orig <= 0 then
+		orig = 16
+	end
+	pcall(function()
+		hum.PlatformStand = false
+		hum.WalkSpeed = orig
+	end)
+end
+
+local function setWalkspeedEnabled(on)
+	walkspeedConfig.enabled = (on == true)
+	if walkspeedConfig.enabled then
+		applyWalkspeedNow()
+	else
+		restoreOriginalWalkspeed()
+	end
+	refreshAllFloatingButtons()
 end
 
 local function bindWalkspeedCharacter(char)
@@ -592,13 +882,19 @@ local function bindWalkspeedCharacter(char)
 	if not char then return end
 	local hum = char:WaitForChild("Humanoid", 8)
 	if not hum then return end
-	applyWalkspeedNow()
+	captureBaseWalkspeed(hum)
+	if walkspeedConfig.enabled then
+		applyWalkspeedNow()
+	end
 	walkspeedHumConn = hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
-		if walkspeedConfig.enabled and hum.Parent and hum.Health > 0 then
+		if not hum.Parent or hum.Health <= 0 then return end
+		if walkspeedConfig.enabled then
 			local targetSpeed = math.clamp(tonumber(walkspeedConfig.speed) or 16, 0, 300)
 			if hum.WalkSpeed ~= targetSpeed then
 				hum.WalkSpeed = targetSpeed
 			end
+		elseif not baseSpeedByHum[hum] and hum.WalkSpeed > 0 then
+			baseSpeedByHum[hum] = hum.WalkSpeed
 		end
 	end)
 end
@@ -611,8 +907,16 @@ LocalPlayer.CharacterAdded:Connect(function(char)
 	task.spawn(bindWalkspeedCharacter, char)
 end)
 
-RunService.Heartbeat:Connect(applyWalkspeedNow)
-RunService.Stepped:Connect(applyWalkspeedNow)
+RunService.Heartbeat:Connect(function()
+	if walkspeedConfig.enabled then
+		applyWalkspeedNow()
+	end
+end)
+RunService.Stepped:Connect(function()
+	if walkspeedConfig.enabled then
+		applyWalkspeedNow()
+	end
+end)
 
 local fallenLockConnection = nil
 local function setFallenLockState(on)
@@ -1015,6 +1319,11 @@ local function detach()
 			pcall(function() AC.MyHum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
 		end
 	end
+	if walkspeedConfig.enabled then
+		applyWalkspeedNow()
+	else
+		restoreOriginalWalkspeed()
+	end
 end
 
 local function attachLoop()
@@ -1071,7 +1380,6 @@ local invisAnimTrack = nil
 local lastInvisHumanoid = nil
 local invisConnections = {}
 local isInvisible = false
-local invisWanted = false
 local invisTransparency = 0.5
 
 local function applyTransparencyToPart(part)
@@ -1226,6 +1534,7 @@ local function setHideVoidState(on)
 		rootPart.AssemblyLinearVelocity = Vector3.zero
 		rootPart.AssemblyAngularVelocity = Vector3.zero
 	end
+	refreshAllFloatingButtons()
 end
 
 --========================================
@@ -1428,36 +1737,80 @@ local function getSelectedPlayerLabels()
 end
 
 local isSyncingUI = false
+local floatToggleControllers = {}
 
-local attackToggle = Combat:Toggle({
+local function addFloatingToggleForFeature(parentTab, key, nameKey, getActiveFn, setActiveFn, uiToggleRefGetter)
+	local controller = registerFloatingFeature(key, function() return L(nameKey) end, getActiveFn, function(nextVal)
+		setActiveFn(nextVal)
+		local tgl = uiToggleRefGetter()
+		if tgl and tgl.Set then
+			isSyncingUI = true
+			pcall(function() tgl:Set(nextVal) end)
+			isSyncingUI = false
+		end
+	end)
+	floatToggleControllers[key] = controller
+
+	local floatTgl = parentTab:Toggle({
+		Title = string.format(L("floatTogglePrefix"), L(nameKey)),
+		Desc = string.format(L("floatToggleDesc"), L(nameKey)),
+		Value = false,
+		Callback = function(v)
+			if isSyncingUI then return end
+			controller.setVisible(v == true)
+		end,
+	})
+
+	return {
+		floatToggle = floatTgl,
+		controller = controller,
+		nameKey = nameKey,
+	}
+end
+
+local function setAttackState(on)
+	combatConfig.enabled = (on == true)
+	if combatConfig.enabled then
+		acquireNewTarget(true)
+	else
+		currentTargetPlayer = nil
+		detach()
+	end
+	refreshAllFloatingButtons()
+end
+
+attackToggle = Combat:Toggle({
 	Title = L("attackToggle"),
 	Desc = L("attackDesc"),
 	Value = combatConfig.enabled,
 	Callback = function(v)
-		combatConfig.enabled = (v == true)
-		if combatConfig.enabled then
-			acquireNewTarget(true)
-		else
-			currentTargetPlayer = nil
-			detach()
-		end
+		if isSyncingUI then return end
+		setAttackState(v == true)
 	end,
 })
+local attackFloatMeta = addFloatingToggleForFeature(Combat, "attack", "attackToggle", function() return combatConfig.enabled end, setAttackState, function() return attackToggle end)
 
-local wallComboToggle = Combat:Toggle({
+local function setWallComboState(on)
+	combatConfig.wallComboAnywhere = (on == true)
+	if not combatConfig.wallComboAnywhere then
+		getgenv().hkgwalldesync = nil
+		wallComboActive = false
+	end
+	refreshAllFloatingButtons()
+end
+
+wallComboToggle = Combat:Toggle({
 	Title = L("wallComboToggle"),
 	Desc = L("wallComboDesc"),
 	Value = combatConfig.wallComboAnywhere,
 	Callback = function(v)
-		combatConfig.wallComboAnywhere = (v == true)
-		if not combatConfig.wallComboAnywhere then
-			getgenv().hkgwalldesync = nil
-			wallComboActive = false
-		end
+		if isSyncingUI then return end
+		setWallComboState(v == true)
 	end,
 })
+local wallComboFloatMeta = addFloatingToggleForFeature(Combat, "wallCombo", "wallComboToggle", function() return combatConfig.wallComboAnywhere end, setWallComboState, function() return wallComboToggle end)
 
-local targetModeDropdown = Combat:Dropdown({
+targetModeDropdown = Combat:Dropdown({
 	Title = L("targetModeDropdown"),
 	Desc = L("targetModeDesc"),
 	Values = { L("tmRandom"), L("tmNearest"), L("tmLock") },
@@ -1470,7 +1823,7 @@ local targetModeDropdown = Combat:Dropdown({
 	end,
 })
 
-local lockListDropdown = Combat:Dropdown({
+lockListDropdown = Combat:Dropdown({
 	Title = L("lockListDropdown"),
 	Desc = L("lockListDesc"),
 	Values = getPlayerLockChoices(),
@@ -1500,7 +1853,7 @@ local lockListDropdown = Combat:Dropdown({
 	end,
 })
 
-local attachModeDropdown = Combat:Dropdown({
+attachModeDropdown = Combat:Dropdown({
 	Title = L("attachModeDropdown"),
 	Desc = L("attachModeDesc"),
 	Values = { L("amBehind"), L("amOrbit"), L("amDown") },
@@ -1512,16 +1865,23 @@ local attachModeDropdown = Combat:Dropdown({
 	end,
 })
 
-local autoNextToggle = Combat:Toggle({
+local function setAutoNextState(on)
+	combatConfig.autoNextTarget = (on == true)
+	refreshAllFloatingButtons()
+end
+
+autoNextToggle = Combat:Toggle({
 	Title = L("autoNextToggle"),
 	Desc = L("autoNextDesc"),
 	Value = combatConfig.autoNextTarget,
 	Callback = function(v)
-		combatConfig.autoNextTarget = (v == true)
+		if isSyncingUI then return end
+		setAutoNextState(v == true)
 	end,
 })
+local autoNextFloatMeta = addFloatingToggleForFeature(Combat, "autoNext", "autoNextToggle", function() return combatConfig.autoNextTarget end, setAutoNextState, function() return autoNextToggle end)
 
-local distanceSlider = Combat:Slider({
+distanceSlider = Combat:Slider({
 	Title = L("distanceSlider"),
 	Desc = L("distanceDesc"),
 	Step = 0.5,
@@ -1532,7 +1892,7 @@ local distanceSlider = Combat:Slider({
 	end,
 })
 
-local heightSlider = Combat:Slider({
+heightSlider = Combat:Slider({
 	Title = L("heightSlider"),
 	Desc = L("heightDesc"),
 	Step = 0.5,
@@ -1543,7 +1903,7 @@ local heightSlider = Combat:Slider({
 	end,
 })
 
-local orbitSpeedSlider = Combat:Slider({
+orbitSpeedSlider = Combat:Slider({
 	Title = L("orbitSpeedSlider"),
 	Desc = L("orbitSpeedDesc"),
 	Step = 0.5,
@@ -1567,7 +1927,7 @@ local secTechHelp = TechHelp:Section({
 })
 
 local techHelpPara = TechHelp:Paragraph({
-	Title = L("secTechHelp"),
+	Title = L("techHelpTitle"),
 	Desc = L("techHelpPlaceholder"),
 	Image = "sparkles",
 })
@@ -1586,7 +1946,7 @@ local secMoveset = Moveset:Section({
 })
 
 local movesetPara = Moveset:Paragraph({
-	Title = L("secMoveset"),
+	Title = L("movesetTitle"),
 	Desc = L("movesetPlaceholder"),
 	Image = "shirt",
 })
@@ -1604,52 +1964,67 @@ local secUtility = Utility:Section({
 	TextSize = 14,
 })
 
-local antiVoidToggle = Utility:Toggle({
+local function setAntiVoidState(on)
+	combatConfig.antiVoid = (on == true)
+	setFallenLockState(combatConfig.antiVoid)
+	refreshAllFloatingButtons()
+end
+
+antiVoidToggle = Utility:Toggle({
 	Title = L("antiVoidToggle"),
 	Desc = L("antiVoidDesc"),
 	Value = combatConfig.antiVoid,
 	Callback = function(v)
-		combatConfig.antiVoid = (v == true)
-		setFallenLockState(combatConfig.antiVoid)
+		if isSyncingUI then return end
+		setAntiVoidState(v == true)
 	end,
 })
+local antiVoidFloatMeta = addFloatingToggleForFeature(Utility, "antiVoid", "antiVoidToggle", function() return combatConfig.antiVoid end, setAntiVoidState, function() return antiVoidToggle end)
 
-local hideVoidToggle = Utility:Toggle({
+hideVoidToggle = Utility:Toggle({
 	Title = L("hideVoidToggle"),
 	Desc = L("hideVoidDesc"),
 	Value = combatConfig.hideVoid,
 	Callback = function(v)
+		if isSyncingUI then return end
 		setHideVoidState(v == true)
 	end,
 })
+local hideVoidFloatMeta = addFloatingToggleForFeature(Utility, "hideVoid", "hideVoidToggle", function() return combatConfig.hideVoid end, setHideVoidState, function() return hideVoidToggle end)
 
-local invisibleToggle = Utility:Toggle({
+local function setInvisibleState(on)
+	invisWanted = (on == true)
+	if invisWanted then
+		enableInvisible()
+	else
+		disableInvisible()
+	end
+	refreshAllFloatingButtons()
+end
+
+invisibleToggle = Utility:Toggle({
 	Title = L("invisibleToggle"),
 	Desc = L("invisibleDesc"),
 	Value = invisWanted,
 	Callback = function(v)
-		invisWanted = (v == true)
-		if invisWanted then
-			enableInvisible()
-		else
-			disableInvisible()
-		end
+		if isSyncingUI then return end
+		setInvisibleState(v == true)
 	end,
 })
+local invisibleFloatMeta = addFloatingToggleForFeature(Utility, "invisible", "invisibleToggle", function() return invisWanted end, setInvisibleState, function() return invisibleToggle end)
 
-local walkspeedToggle = Utility:Toggle({
+walkspeedToggle = Utility:Toggle({
 	Title = L("walkspeedToggle"),
 	Desc = L("walkspeedDesc"),
 	Value = walkspeedConfig.enabled,
 	Callback = function(v)
-		walkspeedConfig.enabled = (v == true)
-		if walkspeedConfig.enabled then
-			applyWalkspeedNow()
-		end
+		if isSyncingUI then return end
+		setWalkspeedEnabled(v == true)
 	end,
 })
+local walkspeedFloatMeta = addFloatingToggleForFeature(Utility, "walkspeed", "walkspeedToggle", function() return walkspeedConfig.enabled end, setWalkspeedEnabled, function() return walkspeedToggle end)
 
-local walkspeedSlider = Utility:Slider({
+walkspeedSlider = Utility:Slider({
 	Title = L("walkspeedSlider"),
 	Desc = L("walkspeedSliderDesc"),
 	Step = 1,
@@ -1676,7 +2051,7 @@ local secMisc = Misc:Section({
 })
 
 local miscPara = Misc:Paragraph({
-	Title = L("secMisc"),
+	Title = L("miscTitle"),
 	Desc = L("miscPlaceholder"),
 	Image = "layout-grid",
 })
@@ -1718,6 +2093,7 @@ local function applyMenuTheme(themeKey)
 			Window:SetTheme(spec.Name)
 		end
 	end)
+	refreshAllFloatingButtons()
 end
 
 local themeCodeToLabel = {
@@ -1734,14 +2110,22 @@ local function labelToThemeCode(lbl)
 	return "purple"
 end
 
-local languageDropdown
-local themeDropdown
+local allFloatMetas = {
+	attackFloatMeta,
+	wallComboFloatMeta,
+	autoNextFloatMeta,
+	antiVoidFloatMeta,
+	hideVoidFloatMeta,
+	invisibleFloatMeta,
+	walkspeedFloatMeta,
+}
 
 local function applyLanguage(langCode)
 	uiSettings.language = (langCode == "en") and "en" or "vi"
 	isSyncingUI = true
 
 	pcall(function()
+		if Window.SetTitle then Window:SetTitle(L("windowTitle")) end
 		if Window.SetAuthor then Window:SetAuthor(L("windowAuthor")) end
 		if Info and Info.SetTitle then Info:SetTitle(L("tabInfo")) end
 		if Combat and Combat.SetTitle then Combat:SetTitle(L("tabCombat")) end
@@ -1801,11 +2185,11 @@ local function applyLanguage(langCode)
 		if orbitSpeedSlider and orbitSpeedSlider.SetDesc then orbitSpeedSlider:SetDesc(L("orbitSpeedDesc")) end
 
 		if secTechHelp and secTechHelp.SetTitle then secTechHelp:SetTitle(L("secTechHelp")) end
-		if techHelpPara and techHelpPara.Set then techHelpPara:Set({ Title = L("secTechHelp"), Desc = L("techHelpPlaceholder") }) end
+		if techHelpPara and techHelpPara.Set then techHelpPara:Set({ Title = L("techHelpTitle"), Desc = L("techHelpPlaceholder") }) end
 		if secMoveset and secMoveset.SetTitle then secMoveset:SetTitle(L("secMoveset")) end
-		if movesetPara and movesetPara.Set then movesetPara:Set({ Title = L("secMoveset"), Desc = L("movesetPlaceholder") }) end
+		if movesetPara and movesetPara.Set then movesetPara:Set({ Title = L("movesetTitle"), Desc = L("movesetPlaceholder") }) end
 		if secMisc and secMisc.SetTitle then secMisc:SetTitle(L("secMisc")) end
-		if miscPara and miscPara.Set then miscPara:Set({ Title = L("secMisc"), Desc = L("miscPlaceholder") }) end
+		if miscPara and miscPara.Set then miscPara:Set({ Title = L("miscTitle"), Desc = L("miscPlaceholder") }) end
 
 		if secUtility and secUtility.SetTitle then secUtility:SetTitle(L("secUtility")) end
 		if antiVoidToggle and antiVoidToggle.SetTitle then antiVoidToggle:SetTitle(L("antiVoidToggle")) end
@@ -1818,6 +2202,18 @@ local function applyLanguage(langCode)
 		if walkspeedToggle and walkspeedToggle.SetDesc then walkspeedToggle:SetDesc(L("walkspeedDesc")) end
 		if walkspeedSlider and walkspeedSlider.SetTitle then walkspeedSlider:SetTitle(L("walkspeedSlider")) end
 		if walkspeedSlider and walkspeedSlider.SetDesc then walkspeedSlider:SetDesc(L("walkspeedSliderDesc")) end
+
+		for _, meta in ipairs(allFloatMetas) do
+			if meta and meta.floatToggle then
+				local featTitle = L(meta.nameKey)
+				if meta.floatToggle.SetTitle then
+					meta.floatToggle:SetTitle(string.format(L("floatTogglePrefix"), featTitle))
+				end
+				if meta.floatToggle.SetDesc then
+					meta.floatToggle:SetDesc(string.format(L("floatToggleDesc"), featTitle))
+				end
+			end
+		end
 
 		if secConfig and secConfig.SetTitle then secConfig:SetTitle(L("secConfig")) end
 		if autoLoadToggle and autoLoadToggle.SetTitle then autoLoadToggle:SetTitle(L("autoLoadToggle")) end
@@ -1848,12 +2244,13 @@ local function applyLanguage(langCode)
 		end
 	end)
 
+	refreshAllFloatingButtons()
 	isSyncingUI = false
 end
 
 local function applyDecodedConfig(data, silent)
 	if type(data) ~= "table" then
-		if not silent then notify("HKG Official", L("notifyNoConfig")) end
+		if not silent then notify(L("windowTitle"), L("notifyNoConfig")) end
 		return false
 	end
 
@@ -1902,6 +2299,13 @@ local function applyDecodedConfig(data, silent)
 		invisWanted = data.invisibleWanted
 	end
 
+	local visibleSet = {}
+	if type(data.visibleFloats) == "table" then
+		for _, k in ipairs(data.visibleFloats) do
+			visibleSet[tostring(k)] = true
+		end
+	end
+
 	applyLanguage(uiSettings.language)
 	applyMenuTheme(uiSettings.theme)
 	applyMenuScale(uiSettings.scalePercent)
@@ -1931,17 +2335,26 @@ local function applyDecodedConfig(data, silent)
 		if invisibleToggle and invisibleToggle.Set then invisibleToggle:Set(invisWanted) end
 		if walkspeedToggle and walkspeedToggle.Set then walkspeedToggle:Set(walkspeedConfig.enabled) end
 		if walkspeedSlider and walkspeedSlider.Set then walkspeedSlider:Set(walkspeedConfig.speed) end
+
+		for key, ctrl in pairs(floatToggleControllers) do
+			local shouldShow = visibleSet[key] == true
+			ctrl.controller.setVisible(shouldShow)
+			if ctrl.floatToggle and ctrl.floatToggle.Set then
+				ctrl.floatToggle:Set(shouldShow)
+			end
+		end
 	end)
 	isSyncingUI = false
 
 	setFallenLockState(combatConfig.antiVoid)
 	setHideVoidState(combatConfig.hideVoid)
 	if invisWanted then enableInvisible() else disableInvisible() end
-	if walkspeedConfig.enabled then applyWalkspeedNow() end
+	if walkspeedConfig.enabled then applyWalkspeedNow() else restoreOriginalWalkspeed() end
 	if combatConfig.enabled then acquireNewTarget(true) else detach() end
+	refreshAllFloatingButtons()
 
 	if not silent then
-		notify("HKG Official", L("notifyLoaded"))
+		notify(L("windowTitle"), L("notifyLoaded"))
 	end
 	return true
 end
@@ -1961,7 +2374,7 @@ saveConfigBtn = Settings:Button({
 	Desc = L("saveConfigDesc"),
 	Callback = function()
 		writeSavedConfig(buildConfigPayload())
-		notify("HKG Official", L("notifySaved"))
+		notify(L("windowTitle"), L("notifySaved"))
 	end,
 })
 
@@ -2003,10 +2416,11 @@ resetConfigBtn = Settings:Button({
 			combat = combatConfig,
 			walkspeed = walkspeedConfig,
 			invisibleWanted = false,
+			visibleFloats = {},
 			ui = uiSettings,
 		}, true)
 		writeSavedConfig(buildConfigPayload())
-		notify("HKG Official", L("notifyReset"))
+		notify(L("windowTitle"), L("notifyReset"))
 	end,
 })
 
@@ -2057,7 +2471,7 @@ languageDropdown = Settings:Dropdown({
 		local chosen = type(selectedVal) == "table" and selectedVal[1] or selectedVal
 		local nextLang = (chosen == LOCALE.en.langEn) and "en" or "vi"
 		applyLanguage(nextLang)
-		notify("HKG Official", nextLang == "en" and L("notifyLangEn") or L("notifyLangVi"))
+		notify(L("windowTitle"), nextLang == "en" and L("notifyLangEn") or L("notifyLangVi"))
 	end,
 })
 
