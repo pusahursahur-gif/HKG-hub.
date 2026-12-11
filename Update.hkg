@@ -1,582 +1,55 @@
 -- ============================================================================
--- FULL PRO AUTO FARM ENGINE + INTEGRATED FAST ATTACK
--- (ALL SEAS, DYNAMIC MAX LEVEL, MULTI-STAGE NPC, SMART STATE MACHINE,
---  RESPAWN WAIT, FIXED ~8 STUDS OVERHEAD LOCK, INTEGRATED FAST ATTACK)
+-- COMPLETE AUTO FARM + CLEAN FAST ATTACK + EXACT MOB GATHER + 7-STUD LOCK
 -- ============================================================================
 do
   local Players = game:GetService("Players")
   local Workspace = game:GetService("Workspace")
   local ReplicatedStorage = game:GetService("ReplicatedStorage")
   local RunService = game:GetService("RunService")
+  local TweenService = game:GetService("TweenService")
+  local UserInputService = game:GetService("UserInputService")
   local LocalPlayer = Players.LocalPlayer
 
-  -- Cấu hình cố định trên đầu mục tiêu ~8 stud (chống rung/nhấp nhô)
-  local OVERHEAD_OFFSET_STUDS = 8
-  local HOLD_DEADZONE_STUDS = 2.6
-  local MOB_SHIFT_THRESHOLD_STUDS = 4.2
-  local STUCK_CHECK_INTERVAL = 2.5
-  local STUCK_MIN_MOVE_STUDS = 4.0
+  -- Dọn FastAttack cũ nếu có
+  if _G.FastAttackUnload then
+    pcall(_G.FastAttackUnload)
+  end
 
-  -- Cấu hình Fast Attack tích hợp
-  local FastAttackConfig = ScriptStorage.FastAttackConfig or {
+  local OVERHEAD_STUDS = 7
+  local HOLD_DEADZONE = 2.4
+  local MOB_DRIFT_LIMIT = 3.8
+  local GATHER_RADIUS = 145
+  local GATHER_MAX_MOBS = 10
+
+  local FastAttackCfg = {
     Enabled = true,
-    Range = 100,
-    Interval = 0.02,
-    MaxTargets = 12,
-    UseExternalIfPresent = false
+    Range = 85,
+    Interval = 0.065,
+    MaxTargets = 12
   }
-  ScriptStorage.FastAttackConfig = FastAttackConfig
+  _G.FastAttackEnabled = true
 
-  local FarmEngine = ScriptStorage.FarmEngine or {
+  local HubFarm = ScriptStorage.HubFarm or {
     Enabled = true,
-    State = "INIT_CHECK",
     Plan = nil,
-    LockedMob = nil,
-    LockedOverheadPos = nil,
-    LastMobAnchorPos = nil,
-    WaitAnchorCFrame = nil,
-    LastStartQuestAt = 0,
-    LastAbandonAt = 0,
-    LastNpcAttemptAt = 0,
-    NpcFailCount = 0,
-    LastStuckSampleAt = 0,
-    LastStuckSamplePos = nil,
-    LastEquipAt = 0,
-    PreferredWeaponType = nil,
-    Stats = {
-      QuestsStarted = 0,
-      QuestsCompletedOrSwapped = 0,
-      MobsDefeated = 0
-    }
+    PrimaryMob = nil,
+    LockedTopPos = nil,
+    LastPrimaryPos = nil,
+    WaitSpot = nil,
+    LastStartQuest = 0,
+    LastAbandonQuest = 0,
+    LastEquipAt = 0
   }
-  ScriptStorage.FarmEngine = FarmEngine
-
-  -- Dọn thread & listener cũ của lần chạy trước
-  if genv2 and genv2.__KsHubFullFarmEngineThread then
-    pcall(task.cancel, genv2.__KsHubFullFarmEngineThread)
-  end
-  if genv2 and genv2.__KsHubFastAttackConn then
-    pcall(function() genv2.__KsHubFastAttackConn:Disconnect() end)
-    genv2.__KsHubFastAttackConn = nil
-  end
-  if genv2 and genv2.__KsHubCharAddedConn then
-    pcall(function() genv2.__KsHubCharAddedConn:Disconnect() end)
-    genv2.__KsHubCharAddedConn = nil
-  end
-
-  -- Đảm bảo HasAliveMobNearAnchor luôn khả dụng cho CombatController
-  if type(CombatController.HasAliveMobNearAnchor) ~= "function" then
-    CombatController.HasAliveMobNearAnchor = function(mobName, anchorCf, radius)
-      if not anchorCf then return false end
-      local limit = radius or (CombatController.GRAB_DISTANCE or 350)
-      local enemies = Workspace:FindFirstChild("Enemies")
-      if not enemies then return false end
-      for _, mob in ipairs(enemies:GetChildren()) do
-        if mob.Name == mobName and not mob:FindFirstChild("Ignored") then
-          local _, hrp = CombatController.GetAliveMob(mob)
-          if hrp and (hrp.Position - anchorCf.Position).Magnitude <= limit then
-            return true
-          end
-        end
-      end
-      return false
-    end
-  end
-
-  -- Đảm bảo TweenController.Create hoạt động ổn định qua CreateDirect nếu cần
-  if type(TweenController.Create) ~= "function" and type(TweenController.CreateDirect) == "function" then
-    TweenController.Create = function(target, bypassSpecial, stopWhenDone)
-      return TweenController.CreateDirect(target, bypassSpecial, stopWhenDone)
-    end
-  end
-
-  -- Cập nhật MaxLevel động nếu game/module có cung cấp để luôn theo kịp bản cập nhật mới
-  local function getDynamicMaxLevel()
-    local currentMax = tonumber(MaxLevel) or 2800
-    pcall(function()
-      local statsMod = ReplicatedStorage:FindFirstChild("Stats") or ReplicatedStorage:FindFirstChild("LevelCap")
-      if statsMod and statsMod:IsA("ModuleScript") then
-        local m = require(statsMod)
-        if type(m) == "table" and tonumber(m.MaxLevel) then
-          currentMax = math.max(currentMax, tonumber(m.MaxLevel))
-        end
-      end
-    end)
-    MaxLevel = currentMax
-    return currentMax
-  end
-
-  local function getCurrentLevel()
-    local lv = 0
-    if type(GetLiveLevel) == "function" then
-      lv = tonumber(GetLiveLevel()) or 0
-    end
-    if lv <= 0 and LocalPlayer:FindFirstChild("Data") and LocalPlayer.Data:FindFirstChild("Level") then
-      lv = tonumber(LocalPlayer.Data.Level.Value) or 0
-    end
-    if lv <= 0 and ScriptStorage.PlayerData and tonumber(ScriptStorage.PlayerData.Level) then
-      lv = tonumber(ScriptStorage.PlayerData.Level) or 0
-    end
-    return math.clamp(math.max(1, lv), 1, getDynamicMaxLevel())
-  end
-
-  -- Chuẩn hóa chuỗi tên quái / nhiệm vụ để so sánh chính xác
-  local function normalizeLabel(raw)
-    local s = tostring(raw or "")
-    s = s:gsub("<[^>]+>", "")
-    s = s:gsub("%s*%b()", "")
-    s = s:gsub("Military%s+", "Mil. ")
-    s = s:gsub("%s+", " ")
-    s = s:gsub("^%s*(.-)%s*$", "%1")
-    return s:lower()
-  end
-
-  -- Kiểm tra quest có thuộc dải level của Sea hiện tại không
-  local function isLevelInSeaRange(reqLevel, seaIdx)
-    local req = tonumber(reqLevel) or 0
-    if seaIdx == 1 then
-      return req < 700
-    elseif seaIdx == 2 then
-      return (req >= 700) and (req < 1500)
-    elseif seaIdx == 3 then
-      return req >= 1500
-    end
-    return true
-  end
-
-  -- Trích xuất CFrame an toàn từ Instance (Model / BasePart)
-  local function extractInstanceCFrame(inst)
-    if typeof(inst) ~= "Instance" then return nil end
-    local ok, cf = pcall(function()
-      if inst:IsA("BasePart") then
-        return inst.CFrame
-      elseif inst:IsA("Model") then
-        return inst:GetPivot()
-          or (inst.PrimaryPart and inst.PrimaryPart.CFrame)
-          or (inst:FindFirstChild("HumanoidRootPart") and inst.HumanoidRootPart.CFrame)
-      end
-      return nil
-    end)
-    return ok and cf or nil
-  end
-
-  -- Sao chép chuỗi quest an toàn và bỏ chặng boss cuối (Task[mob] == 1) khi farm level thường
-  local function getFarmableQuestChain(rawChain)
-    if type(rawChain) ~= "table" or #rawChain == 0 then
-      return nil
-    end
-    local lastStage = rawChain[#rawChain]
-    if lastStage and type(lastStage.Task) == "table" then
-      for _, reqCount in pairs(lastStage.Task) do
-        if tonumber(reqCount) == 1 and #rawChain > 1 then
-          local trimmed = {}
-          for i = 1, #rawChain - 1 do
-            trimmed[i] = rawChain[i]
-          end
-          return trimmed
-        end
-      end
-    end
-    return rawChain
-  end
-
-  -- Tìm vị trí NPC giao nhiệm vụ cho mọi Sea & mọi stage của NPC đó
-  local function resolveNpcCFrame(questId, stageInfo, mobName, excludeFailedPos)
-    local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-    local refPos = hrp and hrp.Position or Vector3.new(0, 0, 0)
-    local reqLv = stageInfo and tonumber(stageInfo.LevelReq) or nil
-
-    local function isExcluded(cf)
-      if not excludeFailedPos or not cf then return false end
-      return (cf.Position - excludeFailedPos).Magnitude < 12
-    end
-
-    if questNameOverrides and questNameOverrides[questId] then
-      local overrideName = tostring(questNameOverrides[questId])
-      if type(matchQuestTitle) == "function" then
-        local cf = matchQuestTitle(overrideName, nil, reqLv)
-        if cf and not isExcluded(cf) then return cf end
-      end
-      if submergedNpcFallbacks and submergedNpcFallbacks[overrideName] then
-        local cf = submergedNpcFallbacks[overrideName]
-        if not isExcluded(cf) then return cf end
-      end
-    end
-
-    local okGuide, guideMod = pcall(function()
-      return require(ReplicatedStorage:WaitForChild("GuideModule", 3))
-    end)
-    local npcList = okGuide and guideMod and guideMod.Data and guideMod.Data.NPCList
-    if type(npcList) == "table" and reqLv then
-      local bestCf, bestDist = nil, math.huge
-      for inst, info in pairs(npcList) do
-        if typeof(inst) == "Instance" and type(info) == "table" and type(info.Levels) == "table" then
-          if table.find(info.Levels, reqLv) then
-            local cf = extractInstanceCFrame(inst)
-            if cf and not isExcluded(cf) then
-              local d = (cf.Position - refPos).Magnitude
-              if d < bestDist then
-                bestDist = d
-                bestCf = cf
-              end
-            end
-          end
-        end
-      end
-      if bestCf then return bestCf end
-    end
-
-    local key1 = tostring(questId or "")
-      :gsub("SideQuest", "")
-      :gsub("Quest", "")
-      :gsub("(%d+)", " %1")
-      :lower()
-      :gsub("^%s*(.-)%s*$", "%1")
-    local key2 = normalizeLabel(mobName)
-
-    local bestFolderCf, bestFolderRank = nil, 99
-    for _, folder in ipairs({Workspace:FindFirstChild("NPCs"), ReplicatedStorage:FindFirstChild("NPCs")}) do
-      if folder then
-        for _, child in ipairs(folder:GetChildren()) do
-          local cname = child.Name:lower()
-          if cname:find("quest", 1, true) or cname:find("giver", 1, true) then
-            local rank = nil
-            if key1 ~= "" and cname:find(key1, 1, true) then
-              rank = 1
-            elseif key2 ~= "" and cname:find(key2, 1, true) then
-              rank = 2
-            end
-            if rank and rank < bestFolderRank then
-              local cf = extractInstanceCFrame(child)
-              if cf and not isExcluded(cf) then
-                bestFolderRank = rank
-                bestFolderCf = cf
-              end
-            end
-          end
-        end
-      end
-    end
-    if bestFolderCf then return bestFolderCf end
-
-    if mobName and ScriptStorage.MobRegions and ScriptStorage.MobRegions[mobName] and ScriptStorage.MobRegions[mobName][1] then
-      local entry = ScriptStorage.MobRegions[mobName][1]
-      local cf = (typeof(entry) == "CFrame" and entry) or CFrame.new(entry)
-      if not isExcluded(cf) then return cf end
-    end
-
-    local enemySpawns = Workspace:FindFirstChild("_WorldOrigin") and Workspace._WorldOrigin:FindFirstChild("EnemySpawns")
-    if enemySpawns and mobName then
-      local sp = enemySpawns:FindFirstChild(mobName)
-      if sp and sp:IsA("BasePart") then
-        local cf = sp.CFrame + Vector3.new(0, 35, 0)
-        if not isExcluded(cf) then return cf end
-      end
-    end
-
-    return nil
-  end
-
-  -- Chọn nhiệm vụ tối ưu nhất cho level hiện tại trên mọi Sea
-  local function buildQuestPlan(level, excludeFailedPos)
-    local quests = QuestController and QuestController.Quests
-    if type(quests) ~= "table" then return nil end
-
-    local teamName = (LocalPlayer.Team and LocalPlayer.Team.Name)
-      or ((Config.Team == "Marines") and "Marines" or "Pirates")
-    local starterMobHint = (level < 10) and ((teamName == "Marines") and "trainee" or "bandit") or nil
-
-    local function matchesStarter(chain)
-      if not starterMobHint then return true end
-      local tasks = chain[1] and chain[1].Task
-      if type(tasks) ~= "table" then return false end
-      for mobKey in pairs(tasks) do
-        if tostring(mobKey):lower():find(starterMobHint, 1, true) then
-          return true
-        end
-      end
-      return false
-    end
-
-    local function findBestChain(enforceSea)
-      local bestReq = -1
-      local bestId = nil
-      local bestChain = nil
-
-      for qId, rawChain in pairs(quests) do
-        local isBlocked = QuestController.BlacklistedQuestIds and QuestController.BlacklistedQuestIds[qId]
-        local firstStage = type(rawChain) == "table" and rawChain[1]
-        local req = firstStage and tonumber(firstStage.LevelReq) or nil
-
-        if not isBlocked and firstStage and req and (req <= level) then
-          local seaValid = (not enforceSea) or isLevelInSeaRange(req, SeaIndex)
-          if seaValid and (req > bestReq) and matchesStarter(rawChain) then
-            local cleanChain = getFarmableQuestChain(rawChain)
-            if cleanChain then
-              bestReq = req
-              bestId = qId
-              bestChain = cleanChain
-            end
-          end
-        end
-      end
-
-      return bestId, bestChain
-    end
-
-    local chosenId, chosenChain = findBestChain(true)
-    local outOfSeaRange = false
-    if not chosenId then
-      chosenId, chosenChain = findBestChain(false)
-      outOfSeaRange = (chosenId ~= nil)
-    end
-    if not chosenId or not chosenChain then
-      return nil
-    end
-
-    local chosenStageIdx = 1
-    for idx, stage in ipairs(chosenChain) do
-      local sReq = tonumber(stage and stage.LevelReq) or 0
-      if sReq <= level then
-        chosenStageIdx = idx
-      end
-    end
-
-    local stageObj = chosenChain[chosenStageIdx] or chosenChain[#chosenChain]
-    local targetMob = nil
-    local requiredKills = 1
-    if stageObj and type(stageObj.Task) == "table" then
-      for mobName, killCount in pairs(stageObj.Task) do
-        targetMob = tostring(mobName)
-        requiredKills = tonumber(killCount) or 1
-        break
-      end
-    end
-    if not targetMob then return nil end
-
-    local npcCf = resolveNpcCFrame(chosenId, stageObj, targetMob, excludeFailedPos)
-    return {
-      QuestId = chosenId,
-      StageIndex = chosenStageIdx,
-      TotalStages = #chosenChain,
-      QuestTitle = tostring(stageObj.Name or chosenId),
-      LevelReq = tonumber(stageObj.LevelReq) or 0,
-      MobName = targetMob,
-      RequiredKills = requiredKills,
-      NpcCFrame = npcCf,
-      OutOfSeaRange = outOfSeaRange
-    }
-  end
-
-  -- Kiểm tra quest hiện tại trên HUD đã đạt đủ chỉ tiêu chưa
-  local function isClaimedQuestDone()
-    local pg = LocalPlayer:FindFirstChild("PlayerGui")
-    if not pg then return false end
-
-    local tracked = pg:FindFirstChild("TrackedQuestFrame")
-    local tFrame = tracked and tracked:FindFirstChild("Frame")
-    local prog = tFrame and tFrame:FindFirstChild("progress")
-    if prog and type(prog.Text) == "string" then
-      local cur, req = prog.Text:match("^(%d+)%s*/%s*(%d+)$")
-      if cur and req and (tonumber(cur) >= tonumber(req)) then
-        return true
-      end
-    end
-
-    local main = pg:FindFirstChild("Main")
-    local qPanel = main and main:FindFirstChild("Quest")
-    if qPanel and qPanel.Visible then
-      for _, lbl in ipairs(qPanel:GetDescendants()) do
-        if lbl:IsA("TextLabel") and type(lbl.Text) == "string" then
-          local cur, req = lbl.Text:match("%((%d+)%s*/%s*(%d+)%)")
-          if cur and req and (tonumber(cur) >= tonumber(req)) then
-            return true
-          end
-        end
-      end
-    end
-
-    return false
-  end
-
-  local function readActiveQuestTitle()
-    if type(QuestController.GetCurrentClaimQuest) == "function" then
-      local ok, title = pcall(QuestController.GetCurrentClaimQuest)
-      if ok and title and tostring(title) ~= "" then
-        return tostring(title)
-      end
-    end
-    return nil
-  end
-
-  -- Tìm đúng quái mục tiêu đang sống trong Workspace.Enemies
-  local function findExactAliveMob(mobName)
-    local enemies = Workspace:FindFirstChild("Enemies")
-    if not enemies then return nil end
-
-    local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-    local myPos = hrp and hrp.Position or Vector3.new(0, 0, 0)
-    local wantNorm = normalizeLabel(mobName)
-
-    local locked = FarmEngine.LockedMob
-    if locked and locked.Parent == enemies and not locked:FindFirstChild("Ignored") then
-      if normalizeLabel(locked.Name) == wantNorm then
-        local hum, root = CombatController.GetAliveMob(locked)
-        if hum and root and hum.Health > 0 then
-          return locked, hum, root
-        end
-      end
-    end
-
-    local chosenMob, chosenHum, chosenRoot = nil, nil, nil
-    local bestDist = math.huge
-
-    for _, candidate in ipairs(enemies:GetChildren()) do
-      if not candidate:FindFirstChild("Ignored") and normalizeLabel(candidate.Name) == wantNorm then
-        local hum, root = CombatController.GetAliveMob(candidate)
-        if hum and root and hum.Health > 0 then
-          local d = (root.Position - myPos).Magnitude
-          if d < bestDist then
-            bestDist = d
-            chosenMob, chosenHum, chosenRoot = candidate, hum, root
-          end
-        end
-      end
-    end
-
-    if FarmEngine.LockedMob and FarmEngine.LockedMob ~= chosenMob then
-      FarmEngine.LockedOverheadPos = nil
-      FarmEngine.LastMobAnchorPos = nil
-    end
-    FarmEngine.LockedMob = chosenMob
-    return chosenMob, chosenHum, chosenRoot
-  end
-
-  -- Tính CFrame cố định trên đầu mục tiêu ~8 stud
-  local function computeLockedOverheadCFrame(mobRoot)
-    if not mobRoot or not mobRoot.Parent then
-      FarmEngine.LockedOverheadPos = nil
-      FarmEngine.LastMobAnchorPos = nil
-      return nil
-    end
-
-    local mobPos = mobRoot.Position
-    local desiredPos = mobPos + Vector3.new(0, OVERHEAD_OFFSET_STUDS, 0)
-
-    if (not FarmEngine.LockedOverheadPos)
-      or (not FarmEngine.LastMobAnchorPos)
-      or ((mobPos - FarmEngine.LastMobAnchorPos).Magnitude > MOB_SHIFT_THRESHOLD_STUDS) then
-      FarmEngine.LockedOverheadPos = desiredPos
-      FarmEngine.LastMobAnchorPos = mobPos
-    end
-
-    return CFrame.lookAt(FarmEngine.LockedOverheadPos, mobPos)
-  end
-
-  -- Duy trì tư thế cố định trên đầu mục tiêu ~8 stud
-  local function lockOverheadPosition(hrp, mobRoot)
-    local targetCf = computeLockedOverheadCFrame(mobRoot)
-    if not hrp or not targetCf then return false end
-
-    local dist = (hrp.Position - targetCf.Position).Magnitude
-    if dist > HOLD_DEADZONE_STUDS then
-      TweenController.Hovering = false
-      TweenController.HoverCFrame = nil
-      TweenController.Create(targetCf)
-      return false
-    end
-
-    if TweenController.Playing then
-      TweenController.Playing = false
-    end
-    TweenController.Hovering = true
-    TweenController.HoverCFrame = targetCf
-    hrp.AssemblyLinearVelocity = Vector3.zero
-    hrp.AssemblyAngularVelocity = Vector3.zero
-    hrp.CFrame = targetCf
-    return true
-  end
-
-  local function checkAndHandleStuck(hrp, goalPos)
-    if not hrp or not goalPos then return false end
-    local now = os.clock()
-    if (now - (FarmEngine.LastStuckSampleAt or 0)) < STUCK_CHECK_INTERVAL then
-      return false
-    end
-
-    local prevPos = FarmEngine.LastStuckSamplePos
-    FarmEngine.LastStuckSampleAt = now
-    FarmEngine.LastStuckSamplePos = hrp.Position
-
-    if prevPos then
-      local moved = (hrp.Position - prevPos).Magnitude
-      local distGoal = (goalPos - hrp.Position).Magnitude
-      if distGoal > 25 and moved < STUCK_MIN_MOVE_STUDS then
-        FarmEngine.NpcFailCount = (FarmEngine.NpcFailCount or 0) + 1
-        if type(TweenController.ClearGhost) == "function" then
-          pcall(TweenController.ClearGhost)
-        end
-        return true
-      end
-    end
-    return false
-  end
-
-  local function equipBestCombatTool()
-    local char = LocalPlayer.Character
-    local bp = LocalPlayer:FindFirstChild("Backpack")
-    if not char or not bp then return end
-    if (os.clock() - (FarmEngine.LastEquipAt or 0)) < 0.35 then return end
-
-    local equipped = char:FindFirstChildOfClass("Tool")
-    if equipped and table.find({"Melee", "Sword", "Blox Fruit", "Gun"}, equipped.ToolTip) then
-      return
-    end
-
-    local order = {"Melee", "Sword", "Blox Fruit", "Gun"}
-    for _, kind in ipairs(order) do
-      for _, item in ipairs(bp:GetChildren()) do
-        if item:IsA("Tool") and item.ToolTip == kind then
-          local hum = char:FindFirstChildOfClass("Humanoid")
-          if hum then
-            FarmEngine.LastEquipAt = os.clock()
-            pcall(function() hum:EquipTool(item) end)
-            return
-          end
-        end
-      end
-    end
-  end
-
-  local function gatherNearbyMobs(mobName, anchorCf)
-    if not CombatController or not CombatController.GRAB or not anchorCf then return end
-    local session = CombatController.GetBringSession(mobName)
-    if not session then return end
-
-    session.Anchor = anchorCf
-    CombatController.RefreshBringTargets(mobName, session)
-    local centerPos = anchorCf.Position
-
-    for _, mob in ipairs(session.Mobs or {}) do
-      local mHum, mRoot = CombatController.GetAliveMob(mob)
-      if mHum and mRoot and mHum.Health > 0 then
-        mob:SetAttribute("IsGrabbed", true)
-        mob:SetAttribute("OriginPosition", mob:GetAttribute("OriginPosition") or mRoot.CFrame)
-        CombatController.FreezeMob(mob, CFrame.new(centerPos))
-      end
-    end
-  end
+  ScriptStorage.HubFarm = HubFarm
 
   -- ==========================================================================
-  -- FAST ATTACK SUBSYSTEM (HÒA HỢP VỚI FARMEngine & LOCKED MOB)
+  -- A. FAST ATTACK TỐI ƯU (TỪ BLOX FRUIT.TXT + LỌC IGNORED & ĐỒNG BỘ TOGGLE)
   -- ==========================================================================
-  local FastAttackInternal = {
-    RegisterAttack = nil,
-    RegisterHit = nil,
-    LastAttackAt = 0
-  }
+  local faConnections = {}
+  local faUnloaded = false
+  local registerAttack, registerHit
 
-  local function findFastAttackRemote(candidates)
+  local function findRemote(candidates)
     local modules = ReplicatedStorage:FindFirstChild("Modules")
     local netFolder = modules and modules:FindFirstChild("Net")
     for _, name in ipairs(candidates) do
@@ -595,328 +68,702 @@ do
     return nil
   end
 
-  local function loadFastAttackRemotes()
-    FastAttackInternal.RegisterAttack = findFastAttackRemote({ "RE/RegisterAttack", "RegisterAttack" })
-    FastAttackInternal.RegisterHit = findFastAttackRemote({ "RE/RegisterHit", "RegisterHit" })
+  local function loadAttackRemotes()
+    registerAttack = findRemote({"RE/RegisterAttack", "RegisterAttack"})
+    registerHit = findRemote({"RE/RegisterHit", "RegisterHit"})
   end
-  loadFastAttackRemotes()
+  loadAttackRemotes()
 
-  local function collectFastAttackTargets(originRoot)
+  local function getValidFastAttackTargets(originRoot)
     local targets = {}
     local enemies = Workspace:FindFirstChild("Enemies")
-    if not enemies or not originRoot then return targets end
-
-    local maxRange = tonumber(FastAttackConfig.Range) or 100
-    local maxTargets = math.max(1, math.floor(tonumber(FastAttackConfig.MaxTargets) or 12))
-    local lockedMob = FarmEngine.LockedMob
-
-    -- Ưu tiên mục tiêu đang khóa nếu còn sống và trong tầm
-    if lockedMob and lockedMob.Parent == enemies and not lockedMob:FindFirstChild("Ignored") then
-      local lHum, lRoot = CombatController.GetAliveMob(lockedMob)
-      if lHum and lRoot and lHum.Health > 0 then
-        local d = (lRoot.Position - originRoot.Position).Magnitude
-        if d <= maxRange then
-          table.insert(targets, { Model = lockedMob, Part = lRoot, Dist = d })
-        end
-      end
-    end
+    if not enemies then return targets end
 
     for _, enemy in ipairs(enemies:GetChildren()) do
-      if enemy ~= lockedMob and not enemy:FindFirstChild("Ignored") then
-        local hum, root = CombatController.GetAliveMob(enemy)
-        if hum and root and hum.Health > 0 then
-          local dist = (root.Position - originRoot.Position).Magnitude
-          if dist <= maxRange then
-            table.insert(targets, { Model = enemy, Part = root, Dist = dist })
+      if not enemy:FindFirstChild("Ignored") then
+        local humanoid = enemy:FindFirstChildOfClass("Humanoid")
+        local root = enemy:FindFirstChild("HumanoidRootPart")
+        if humanoid and root and humanoid.Health > 0 then
+          local distance = (root.Position - originRoot.Position).Magnitude
+          if distance <= FastAttackCfg.Range then
+            table.insert(targets, {Model = enemy, Part = root, Dist = distance})
           end
         end
       end
     end
 
     table.sort(targets, function(a, b)
-      if lockedMob then
-        if a.Model == lockedMob then return true end
-        if b.Model == lockedMob then return false end
-      end
       return a.Dist < b.Dist
     end)
 
-    while #targets > maxTargets do
+    while #targets > FastAttackCfg.MaxTargets do
       table.remove(targets)
     end
-
     return targets
   end
 
-  local function fireFastAttackRemotes(targetList)
-    if #targetList == 0 then return end
-    if not FastAttackInternal.RegisterAttack or not FastAttackInternal.RegisterHit then
-      loadFastAttackRemotes()
-      if not FastAttackInternal.RegisterAttack or not FastAttackInternal.RegisterHit then
-        return
-      end
+  local function executeFastAttack(targetList)
+    if not registerAttack or not registerHit then
+      loadAttackRemotes()
+      if not registerAttack or not registerHit then return end
     end
 
     local hitList = {}
-    for _, t in ipairs(targetList) do
-      table.insert(hitList, { t.Model, t.Part })
+    for _, target in ipairs(targetList) do
+      table.insert(hitList, {target.Model, target.Part})
     end
     local primaryPart = targetList[1].Part
 
     pcall(function()
-      if FastAttackInternal.RegisterAttack:IsA("RemoteEvent") then
-        FastAttackInternal.RegisterAttack:FireServer(0)
+      if registerAttack:IsA("RemoteEvent") then
+        registerAttack:FireServer(0)
       else
-        FastAttackInternal.RegisterAttack:InvokeServer(0)
+        registerAttack:InvokeServer(0)
       end
     end)
 
     pcall(function()
-      if FastAttackInternal.RegisterHit:IsA("RemoteEvent") then
-        FastAttackInternal.RegisterHit:FireServer(primaryPart, hitList)
+      if registerHit:IsA("RemoteEvent") then
+        registerHit:FireServer(primaryPart, hitList)
       else
-        FastAttackInternal.RegisterHit:InvokeServer(primaryPart, hitList)
+        registerHit:InvokeServer(primaryPart, hitList)
       end
     end)
   end
 
-  local function stepFastAttack()
-    if not FarmEngine.Enabled or not FastAttackConfig.Enabled then
+  local lastAttackClock = 0
+  table.insert(faConnections, RunService.Heartbeat:Connect(function()
+    if faUnloaded or not _G.FastAttackEnabled or not HubFarm.Enabled then
       return
     end
-    if FarmEngine.State ~= "ENGAGE_LOCK_8_STUDS" then
-      return
-    end
-
-    local interval = math.max(0.015, tonumber(FastAttackConfig.Interval) or 0.02)
     local now = os.clock()
-    if (now - FastAttackInternal.LastAttackAt) < interval then
+    if (now - lastAttackClock) < FastAttackCfg.Interval then
       return
     end
+    lastAttackClock = now
 
     local char = LocalPlayer.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
     local root = char and char:FindFirstChild("HumanoidRootPart")
-    if not char or not hum or not root or hum.Health <= 0 then
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not char or not root or not hum or hum.Health <= 0 then
       return
     end
     if not char:FindFirstChildOfClass("Tool") then
       return
     end
 
-    local targets = collectFastAttackTargets(root)
-    if #targets == 0 then
-      return
+    local found = getValidFastAttackTargets(root)
+    if #found > 0 then
+      executeFastAttack(found)
     end
+  end))
 
-    FastAttackInternal.LastAttackAt = now
-
-    if FastAttackConfig.UseExternalIfPresent and type(FastAttack) == "table" and type(FastAttack.Attack) == "function" then
-      pcall(FastAttack.Attack)
+  table.insert(faConnections, LocalPlayer.CharacterAdded:Connect(function()
+    task.wait(1)
+    if not faUnloaded then
+      loadAttackRemotes()
     end
-    fireFastAttackRemotes(targets)
+  end))
+
+  _G.FastAttackUnload = function()
+    faUnloaded = true
+    for _, conn in ipairs(faConnections) do
+      pcall(function() conn:Disconnect() end)
+    end
+    table.clear(faConnections)
   end
 
-  genv2.__KsHubFastAttackConn = RunService.Heartbeat:Connect(function()
-    if (genv2.__KsHubRunId ~= currentRunId) or _G.Stop then
-      if genv2.__KsHubFastAttackConn then
-        genv2.__KsHubFastAttackConn:Disconnect()
-        genv2.__KsHubFastAttackConn = nil
+  -- ==========================================================================
+  -- B. HELPER NHIỆM VỤ, NPC, GOM ĐÚNG QUÁI & KHÓA ĐẦU 7 STUD
+  -- ==========================================================================
+  local function callCommF(...)
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local commF = remotes and remotes:FindFirstChild("CommF_")
+    if not commF then return nil end
+    return commF:InvokeServer(...)
+  end
+
+  local function readLevel()
+    local lv = 0
+    pcall(function()
+      if LocalPlayer:FindFirstChild("Data") and LocalPlayer.Data:FindFirstChild("Level") then
+        lv = tonumber(LocalPlayer.Data.Level.Value) or 0
       end
-      return
+    end)
+    if lv <= 0 and type(GetLiveLevel) == "function" then
+      lv = tonumber(GetLiveLevel()) or 0
     end
-    stepFastAttack()
-  end)
+    return math.max(1, lv)
+  end
 
-  genv2.__KsHubCharAddedConn = LocalPlayer.CharacterAdded:Connect(function()
-    task.wait(1)
-    if (genv2.__KsHubRunId == currentRunId) and not _G.Stop then
-      loadFastAttackRemotes()
-    end
-  end)
+  local function normText(s)
+    local str = tostring(s or "")
+    str = str:gsub("<[^>]+>", "")
+    str = str:gsub("%s*%b()", "")
+    str = str:gsub("Military%s+", "Mil. ")
+    str = str:gsub("%s+", " ")
+    str = str:gsub("^%s*(.-)%s*$", "%1")
+    return str:lower()
+  end
 
-  -- Xử lý nhận / đổi / nhận lại quest khi hoàn thành hoặc lệch quest
-  local function handleQuestWorkflow(plan, hrp)
-    if isClaimedQuestDone() then
-      if (os.clock() - (FarmEngine.LastAbandonAt or 0)) >= 0.7 then
-        FarmEngine.LastAbandonAt = os.clock()
-        FarmEngine.Stats.QuestsCompletedOrSwapped += 1
-        pcall(function()
-          if type(QuestController.AbandonQuest) == "function" then
-            QuestController.AbandonQuest()
+  local function inSeaRange(reqLv, seaIdx)
+    local req = tonumber(reqLv) or 0
+    if seaIdx == 1 then return req < 700 end
+    if seaIdx == 2 then return req >= 700 and req < 1500 end
+    if seaIdx == 3 then return req >= 1500 end
+    return true
+  end
+
+  local function stripBossTail(rawChain)
+    if type(rawChain) ~= "table" or #rawChain == 0 then return nil end
+    local last = rawChain[#rawChain]
+    if last and type(last.Task) == "table" then
+      for _, cnt in pairs(last.Task) do
+        if tonumber(cnt) == 1 and #rawChain > 1 then
+          local copy = {}
+          for i = 1, #rawChain - 1 do
+            copy[i] = rawChain[i]
           end
-        end)
-        task.wait(0.2)
+          return copy
+        end
+      end
+    end
+    return rawChain
+  end
+
+  local function resolveQuestNpcCf(questId, stageInfo, mobName)
+    local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local refPos = hrp and hrp.Position or Vector3.new(0, 0, 0)
+    local reqLv = stageInfo and tonumber(stageInfo.LevelReq) or nil
+
+    if questNameOverrides and questNameOverrides[questId] then
+      local ov = tostring(questNameOverrides[questId])
+      if type(matchQuestTitle) == "function" then
+        local cf = matchQuestTitle(ov, nil, reqLv)
+        if cf then return cf end
+      end
+      if submergedNpcFallbacks and submergedNpcFallbacks[ov] then
+        return submergedNpcFallbacks[ov]
       end
     end
 
-    local activeTitle = readActiveQuestTitle()
-    if activeTitle and activeTitle ~= "" then
-      local aNorm = normalizeLabel(activeTitle)
-      local qNorm = normalizeLabel(plan.QuestTitle)
-      local mNorm = normalizeLabel(plan.MobName)
+    local okGuide, guideMod = pcall(function()
+      return require(ReplicatedStorage:WaitForChild("GuideModule", 3))
+    end)
+    local npcList = okGuide and guideMod and guideMod.Data and guideMod.Data.NPCList
+    if type(npcList) == "table" and reqLv then
+      local bestCf, bestDist = nil, math.huge
+      for inst, info in pairs(npcList) do
+        if typeof(inst) == "Instance" and type(info) == "table" and type(info.Levels) == "table" then
+          if table.find(info.Levels, reqLv) then
+            local cf = nil
+            if inst:IsA("BasePart") then
+              cf = inst.CFrame
+            elseif inst:IsA("Model") then
+              cf = inst:GetPivot() or (inst.PrimaryPart and inst.PrimaryPart.CFrame)
+            end
+            if cf then
+              local d = (cf.Position - refPos).Magnitude
+              if d < bestDist then
+                bestDist = d
+                bestCf = cf
+              end
+            end
+          end
+        end
+      end
+      if bestCf then return bestCf end
+    end
 
-      if aNorm:find(qNorm, 1, true) or qNorm:find(aNorm, 1, true) or aNorm:find(mNorm, 1, true) then
-        FarmEngine.NpcFailCount = 0
+    local key = tostring(questId or ""):gsub("SideQuest", ""):gsub("Quest", ""):gsub("(%d+)", " %1"):lower():gsub("^%s*(.-)%s*$", "%1")
+    for _, folder in ipairs({Workspace:FindFirstChild("NPCs"), ReplicatedStorage:FindFirstChild("NPCs")}) do
+      if folder then
+        for _, child in ipairs(folder:GetChildren()) do
+          local n = child.Name:lower()
+          if (n:find("quest", 1, true) or n:find("giver", 1, true)) and key ~= "" and n:find(key, 1, true) then
+            if child:IsA("Model") then return child:GetPivot() end
+            if child:IsA("BasePart") then return child.CFrame end
+          end
+        end
+      end
+    end
+
+    if mobName and ScriptStorage.MobRegions and ScriptStorage.MobRegions[mobName] and ScriptStorage.MobRegions[mobName][1] then
+      local reg = ScriptStorage.MobRegions[mobName][1]
+      return (typeof(reg) == "CFrame" and reg) or CFrame.new(reg)
+    end
+
+    local spawns = Workspace:FindFirstChild("_WorldOrigin") and Workspace._WorldOrigin:FindFirstChild("EnemySpawns")
+    if spawns and mobName then
+      local sp = spawns:FindFirstChild(mobName)
+      if sp and sp:IsA("BasePart") then
+        return sp.CFrame + Vector3.new(0, 35, 0)
+      end
+    end
+    return nil
+  end
+
+  local function pickBestQuest(level)
+    local quests = QuestController and QuestController.Quests
+    if type(quests) ~= "table" then return nil end
+
+    local teamName = (LocalPlayer.Team and LocalPlayer.Team.Name) or ((Config.Team == "Marines") and "Marines" or "Pirates")
+    local starter = (level < 10) and ((teamName == "Marines") and "trainee" or "bandit") or nil
+
+    local function allowStarter(chain)
+      if not starter then return true end
+      local tasks = chain[1] and chain[1].Task
+      if type(tasks) ~= "table" then return false end
+      for mKey in pairs(tasks) do
+        if tostring(mKey):lower():find(starter, 1, true) then
+          return true
+        end
+      end
+      return false
+    end
+
+    local function searchPool(strictSea)
+      local maxReq, bestId, bestChain = -1, nil, nil
+      for qId, rawChain in pairs(quests) do
+        local blocked = QuestController.BlacklistedQuestIds and QuestController.BlacklistedQuestIds[qId]
+        local first = type(rawChain) == "table" and rawChain[1]
+        local req = first and tonumber(first.LevelReq) or nil
+        if not blocked and first and req and req <= level then
+          local seaOk = (not strictSea) or inSeaRange(req, SeaIndex)
+          if seaOk and req > maxReq and allowStarter(rawChain) then
+            local chain = stripBossTail(rawChain)
+            if chain then
+              maxReq = req
+              bestId = qId
+              bestChain = chain
+            end
+          end
+        end
+      end
+      return bestId, bestChain
+    end
+
+    local qId, chain = searchPool(true)
+    if not qId then
+      qId, chain = searchPool(false)
+    end
+    if not qId or not chain then return nil end
+
+    local stageIdx = 1
+    for i, stg in ipairs(chain) do
+      if (tonumber(stg and stg.LevelReq) or 0) <= level then
+        stageIdx = i
+      end
+    end
+
+    local stg = chain[stageIdx] or chain[#chain]
+    local mobName = nil
+    if stg and type(stg.Task) == "table" then
+      for k in pairs(stg.Task) do
+        mobName = tostring(k)
+        break
+      end
+    end
+    if not mobName then return nil end
+
+    return {
+      QuestId = qId,
+      StageIndex = stageIdx,
+      QuestTitle = tostring(stg.Name or qId),
+      LevelReq = tonumber(stg.LevelReq) or 0,
+      MobName = mobName,
+      NpcCFrame = resolveQuestNpcCf(qId, stg, mobName)
+    }
+  end
+
+  local function isQuestCompleted()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if not pg then return false end
+
+    local tracked = pg:FindFirstChild("TrackedQuestFrame")
+    local prog = tracked and tracked:FindFirstChild("Frame") and tracked.Frame:FindFirstChild("progress")
+    if prog and type(prog.Text) == "string" then
+      local cur, req = prog.Text:match("^(%d+)%s*/%s*(%d+)$")
+      if cur and req and tonumber(cur) >= tonumber(req) then
         return true
       end
+    end
 
-      if (os.clock() - (FarmEngine.LastAbandonAt or 0)) >= 0.8 then
-        FarmEngine.LastAbandonAt = os.clock()
-        pcall(function()
-          if type(QuestController.AbandonQuest) == "function" then
-            QuestController.AbandonQuest()
+    local qUi = pg:FindFirstChild("Main") and pg.Main:FindFirstChild("Quest")
+    if qUi and qUi.Visible then
+      for _, lbl in ipairs(qUi:GetDescendants()) do
+        if lbl:IsA("TextLabel") and type(lbl.Text) == "string" then
+          local cur, req = lbl.Text:match("%((%d+)%s*/%s*(%d+)%)")
+          if cur and req and tonumber(cur) >= tonumber(req) then
+            return true
           end
-        end)
+        end
+      end
+    end
+    return false
+  end
+
+  local function getClaimedQuest()
+    if type(QuestController.GetCurrentClaimQuest) == "function" then
+      local ok, title = pcall(QuestController.GetCurrentClaimQuest)
+      if ok and title and tostring(title) ~= "" then
+        return tostring(title)
+      end
+    end
+    return nil
+  end
+
+  local function findTargetMob(mobName)
+    local enemies = Workspace:FindFirstChild("Enemies")
+    if not enemies then return nil end
+
+    local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local myPos = hrp and hrp.Position or Vector3.new(0, 0, 0)
+    local want = normText(mobName)
+
+    local cur = HubFarm.PrimaryMob
+    if cur and cur.Parent == enemies and not cur:FindFirstChild("Ignored") and normText(cur.Name) == want then
+      local hum, root = CombatController.GetAliveMob(cur)
+      if hum and root and hum.Health > 0 then
+        return cur, hum, root
+      end
+    end
+
+    local bestMob, bestHum, bestRoot, bestDist = nil, nil, nil, math.huge
+    for _, mob in ipairs(enemies:GetChildren()) do
+      if not mob:FindFirstChild("Ignored") and normText(mob.Name) == want then
+        local hum, root = CombatController.GetAliveMob(mob)
+        if hum and root and hum.Health > 0 then
+          local d = (root.Position - myPos).Magnitude
+          if d < bestDist then
+            bestDist = d
+            bestMob, bestHum, bestRoot = mob, hum, root
+          end
+        end
+      end
+    end
+
+    if HubFarm.PrimaryMob ~= bestMob then
+      HubFarm.LockedTopPos = nil
+      HubFarm.LastPrimaryPos = nil
+    end
+    HubFarm.PrimaryMob = bestMob
+    return bestMob, bestHum, bestRoot
+  end
+
+  -- Gom các quái đúng tên nhiệm vụ về ngay quanh mục tiêu chính
+  local function gatherMatchingMobs(mobName, primaryMob, centerPos)
+    local enemies = Workspace:FindFirstChild("Enemies")
+    if not enemies or not primaryMob or not centerPos then return end
+
+    local want = normText(mobName)
+    local count = 0
+    local gatherCf = CFrame.new(centerPos + Vector3.new(0, 1, 0))
+
+    pcall(function()
+      if type(sethiddenproperty) == "function" then
+        sethiddenproperty(LocalPlayer, "SimulationRadius", 1000)
+      end
+    end)
+
+    for _, mob in ipairs(enemies:GetChildren()) do
+      if mob ~= primaryMob and not mob:FindFirstChild("Ignored") and normText(mob.Name) == want then
+        local hum, root = CombatController.GetAliveMob(mob)
+        if hum and root and hum.Health > 0 and (root.Position - centerPos).Magnitude <= GATHER_RADIUS then
+          count += 1
+          if count > GATHER_MAX_MOBS then break end
+          pcall(function()
+            for _, part in ipairs(mob:GetDescendants()) do
+              if part:IsA("BasePart") then
+                part.CanCollide = false
+                part.AssemblyLinearVelocity = Vector3.zero
+                part.AssemblyAngularVelocity = Vector3.zero
+              end
+            end
+            root.CFrame = gatherCf
+          end)
+        end
+      end
+    end
+  end
+
+  local function fastTweenTo(targetCf, hrp)
+    local dist = (hrp.Position - targetCf.Position).Magnitude
+    if dist < 140 then
+      hrp.CFrame = hrp.CFrame:Lerp(targetCf, 0.5)
+    end
+    if type(TweenController.CreateDirect) == "function" then
+      TweenController.CreateDirect(targetCf, true, true)
+    elseif type(TweenController.Create) == "function" then
+      TweenController.Create(targetCf)
+    end
+  end
+
+  -- Cố định ngay trên đầu quái cách 7 stud
+  local function lock7StudsOverhead(hrp, mobRoot)
+    local mPos = mobRoot.Position
+    local desiredTop = mPos + Vector3.new(0, OVERHEAD_STUDS, 0)
+
+    if (not HubFarm.LockedTopPos)
+      or (not HubFarm.LastPrimaryPos)
+      or ((mPos - HubFarm.LastPrimaryPos).Magnitude > MOB_DRIFT_LIMIT) then
+      HubFarm.LockedTopPos = desiredTop
+      HubFarm.LastPrimaryPos = mPos
+    end
+
+    local targetCf = CFrame.lookAt(HubFarm.LockedTopPos, mPos)
+    local dist = (hrp.Position - targetCf.Position).Magnitude
+
+    if dist > HOLD_DEADZONE then
+      TweenController.Hovering = false
+      TweenController.HoverCFrame = nil
+      fastTweenTo(targetCf, hrp)
+      return false
+    end
+
+    TweenController.Playing = false
+    TweenController.Hovering = true
+    TweenController.HoverCFrame = targetCf
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.AssemblyAngularVelocity = Vector3.zero
+    hrp.CFrame = targetCf
+    return true
+  end
+
+  local function equipMeleeFromBackpack()
+    local char = LocalPlayer.Character
+    local bp = LocalPlayer:FindFirstChild("Backpack")
+    if not char or not bp then return end
+    if (os.clock() - HubFarm.LastEquipAt) < 0.35 then return end
+
+    local held = char:FindFirstChildOfClass("Tool")
+    if held and held.ToolTip == "Melee" then return end
+
+    for _, kind in ipairs({"Melee", "Sword", "Blox Fruit"}) do
+      for _, item in ipairs(bp:GetChildren()) do
+        if item:IsA("Tool") and item.ToolTip == kind then
+          local hum = char:FindFirstChildOfClass("Humanoid")
+          if hum then
+            HubFarm.LastEquipAt = os.clock()
+            pcall(function() hum:EquipTool(item) end)
+            return
+          end
+        end
+      end
+    end
+  end
+
+  local function syncQuest(plan, hrp)
+    if isQuestCompleted() and (os.clock() - HubFarm.LastAbandonQuest) >= 0.7 then
+      HubFarm.LastAbandonQuest = os.clock()
+      pcall(function() callCommF("AbandonQuest") end)
+      task.wait(0.2)
+    end
+
+    local active = getClaimedQuest()
+    if active then
+      local aN, qN, mN = normText(active), normText(plan.QuestTitle), normText(plan.MobName)
+      if aN:find(qN, 1, true) or qN:find(aN, 1, true) or aN:find(mN, 1, true) then
+        return true
+      end
+      if (os.clock() - HubFarm.LastAbandonQuest) >= 0.8 then
+        HubFarm.LastAbandonQuest = os.clock()
+        pcall(function() callCommF("AbandonQuest") end)
         task.wait(0.2)
       end
     end
 
     if not plan.NpcCFrame then
-      SetTask("MainTask", "Quest NPC Not Found • " .. tostring(plan.QuestTitle))
+      SetTask("MainTask", "Không thấy NPC • " .. plan.QuestTitle)
       return false
     end
 
-    local distNpc = (hrp.Position - plan.NpcCFrame.Position).Magnitude
-    if distNpc > 11 then
-      FarmEngine.State = "TRAVEL_TO_NPC"
-      SetTask("MainTask", "Tweening to NPC • " .. plan.QuestTitle .. " (Lv." .. tostring(plan.LevelReq) .. ")")
-      TweenController.Create(plan.NpcCFrame)
-
-      if checkAndHandleStuck(hrp, plan.NpcCFrame.Position) and FarmEngine.NpcFailCount >= 2 then
-        local altNpc = resolveNpcCFrame(plan.QuestId, {LevelReq = plan.LevelReq}, plan.MobName, plan.NpcCFrame)
-        if altNpc then
-          plan.NpcCFrame = altNpc
-          FarmEngine.NpcFailCount = 0
-        end
-      end
+    if (hrp.Position - plan.NpcCFrame.Position).Magnitude > 11 then
+      SetTask("MainTask", "Bay tới NPC • " .. plan.QuestTitle)
+      fastTweenTo(plan.NpcCFrame, hrp)
       return false
     end
 
     TweenController.Playing = false
-    if (os.clock() - (FarmEngine.LastStartQuestAt or 0)) >= 0.75 then
-      FarmEngine.LastStartQuestAt = os.clock()
-      SetTask("MainTask", "Starting Quest • " .. plan.QuestTitle .. " [Stage " .. tostring(plan.StageIndex) .. "]")
+    if (os.clock() - HubFarm.LastStartQuest) >= 0.75 then
+      HubFarm.LastStartQuest = os.clock()
+      SetTask("MainTask", "Nhận nhiệm vụ • " .. plan.QuestTitle)
       pcall(function()
-        QuestController.StartQuest(plan.QuestId, plan.StageIndex)
+        callCommF("StartQuest", plan.QuestId, plan.StageIndex)
       end)
-      FarmEngine.Stats.QuestsStarted += 1
       task.wait(0.2)
     end
-
-    local confirmedTitle = readActiveQuestTitle()
-    return confirmedTitle ~= nil and confirmedTitle ~= ""
+    return getClaimedQuest() ~= nil
   end
 
-  -- Một bước chạy hoàn chỉnh theo máy trạng thái
-  local function stepFarmEngine()
+  -- ==========================================================================
+  -- C. NÚT NỔI BẬT BẬT/TẮT CHỨC NĂNG (KÉO THẢ ĐƯỢC)
+  -- ==========================================================================
+  local guiParent = (type(gethui) == "function" and gethui())
+    or (pcall(function() return game:GetService("CoreGui") end) and game:GetService("CoreGui"))
+    or LocalPlayer:WaitForChild("PlayerGui")
+
+  pcall(function()
+    local old = guiParent:FindFirstChild("KsHub_MasterFarmBtn")
+    if old then old:Destroy() end
+  end)
+
+  local sg = Instance.new("ScreenGui")
+  sg.Name = "KsHub_MasterFarmBtn"
+  sg.DisplayOrder = 1000000
+  sg.ResetOnSpawn = false
+  sg.IgnoreGuiInset = true
+  sg.Parent = parentGui
+
+  local btn = Instance.new("TextButton")
+  btn.AnchorPoint = Vector2.new(0, 0.5)
+  btn.Position = UDim2.new(0, 18, 0.45, 0)
+  btn.Size = UDim2.new(0, 204, 0, 44)
+  btn.BorderSizePixel = 0
+  btn.AutoButtonColor = false
+  btn.Font = Enum.Font.GothamBold
+  btn.TextSize = 13
+  btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+  btn.Parent = sg
+  Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 12)
+  local stroke = Instance.new("UIStroke", btn)
+  stroke.Thickness = 2
+
+  local function updateToggleUi(lv)
+    local level = lv or readLevel()
+    if HubFarm.Enabled then
+      btn.Text = string.format("AUTO FARM: ON (Lv.%d)", level)
+      TweenService:Create(btn, TweenInfo.new(0.15), {BackgroundColor3 = Color3.fromRGB(16, 185, 129)}):Play()
+      stroke.Color = Color3.fromRGB(167, 243, 208)
+    else
+      btn.Text = string.format("AUTO FARM: OFF (Lv.%d)", level)
+      TweenService:Create(btn, TweenInfo.new(0.15), {BackgroundColor3 = Color3.fromRGB(225, 29, 72)}):Play()
+      stroke.Color = Color3.fromRGB(254, 205, 211)
+    end
+  end
+
+  local function setFarmActive(active)
+    HubFarm.Enabled = (active == true)
+    _G.FastAttackEnabled = HubFarm.Enabled
+    updateToggleUi()
+
+    if not HubFarm.Enabled then
+      HubFarm.PrimaryMob = nil
+      HubFarm.LockedTopPos = nil
+      HubFarm.LastPrimaryPos = nil
+      if TweenController then
+        TweenController.Playing = false
+        TweenController.Hovering = false
+        TweenController.HoverCFrame = nil
+        if type(TweenController.ClearGhost) == "function" then
+          pcall(TweenController.ClearGhost)
+        end
+      end
+      SetTask("MainTask", "Auto Farm • ĐÃ TẮT")
+    end
+  end
+
+  local dragging, moved, dStart, pStart = false, false, nil, nil
+  btn.InputBegan:Connect(function(inp)
+    if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+      dragging, moved, dStart, pStart = true, false, inp.Position, btn.Position
+    end
+  end)
+  UserInputService.InputChanged:Connect(function(inp)
+    if dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+      local delta = inp.Position - dStart
+      if delta.Magnitude > 6 then moved = true end
+      if moved then
+        btn.Position = UDim2.new(pStart.X.Scale, pStart.X.Offset + delta.X, pStart.Y.Scale, pStart.Y.Offset + delta.Y)
+      end
+    end
+  end)
+  UserInputService.InputEnded:Connect(function(inp)
+    if dragging and (inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch) then
+      dragging = false
+      if not moved then setFarmActive(not HubFarm.Enabled) end
+    end
+  end)
+  updateToggleUi()
+
+  -- ==========================================================================
+  -- D. VÒNG LẶP AUTO FARM CHÍNH
+  -- ==========================================================================
+  local function stepFarm()
+    local lv = readLevel()
+    updateToggleUi(lv)
+    if not HubFarm.Enabled then return end
+
     local char = LocalPlayer.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
-
     if not char or not hum or not hrp or hum.Health <= 0 then
-      FarmEngine.State = "INIT_CHECK"
-      FarmEngine.LockedMob = nil
-      FarmEngine.LockedOverheadPos = nil
-      FarmEngine.LastMobAnchorPos = nil
-      SetTask("MainTask", "Waiting Character Spawn...")
+      HubFarm.PrimaryMob = nil
+      HubFarm.LockedTopPos = nil
+      SetTask("MainTask", "Chờ nhân vật hồi sinh...")
       return
     end
 
-    local level = getCurrentLevel()
-    local plan = buildQuestPlan(level, nil)
+    local plan = pickBestQuest(lv)
     if not plan then
-      FarmEngine.State = "IDLE_NO_QUEST"
-      SetTask("MainTask", "No Eligible Quest (Lv." .. tostring(level) .. " • Sea " .. tostring(SeaIndex) .. ")")
+      SetTask("MainTask", "Không thấy nhiệm vụ phù hợp Lv." .. tostring(lv))
       return
     end
 
-    if FarmEngine.Plan
-      and (FarmEngine.Plan.MobName ~= plan.MobName or FarmEngine.Plan.StageIndex ~= plan.StageIndex) then
-      FarmEngine.LockedMob = nil
-      FarmEngine.LockedOverheadPos = nil
-      FarmEngine.LastMobAnchorPos = nil
-      FarmEngine.WaitAnchorCFrame = nil
-      FarmEngine.LastStuckSamplePos = nil
+    if HubFarm.Plan and (HubFarm.Plan.MobName ~= plan.MobName or HubFarm.Plan.StageIndex ~= plan.StageIndex) then
+      HubFarm.PrimaryMob = nil
+      HubFarm.LockedTopPos = nil
+      HubFarm.LastPrimaryPos = nil
+      HubFarm.WaitSpot = nil
     end
-    FarmEngine.Plan = plan
+    HubFarm.Plan = plan
 
-    if ScriptStorage and ScriptStorage.Task then
-      ScriptStorage.Task.QuestDebug = string.format(
-        "Sea %d | Lv.%d/%d | %s [Stg %d/%d, Req %d] -> %s",
-        tonumber(SeaIndex) or 1,
-        level,
-        getDynamicMaxLevel(),
-        plan.QuestTitle,
-        plan.StageIndex,
-        plan.TotalStages,
-        plan.LevelReq,
-        plan.MobName
-      )
-    end
+    if not syncQuest(plan, hrp) then return end
 
-    FarmEngine.State = "QUEST_AUDIT"
-    local questReady = handleQuestWorkflow(plan, hrp)
-    if not questReady then
-      return
-    end
+    local mob, _, mobRoot = findTargetMob(plan.MobName)
+    if not mob or not mobRoot then
+      HubFarm.PrimaryMob = nil
+      HubFarm.LockedTopPos = nil
+      HubFarm.LastPrimaryPos = nil
 
-    local mobModel, mobHum, mobRoot = findExactAliveMob(plan.MobName)
-    if not mobModel or not mobRoot then
-      FarmEngine.State = "WAIT_MOB_RESPAWN"
-      FarmEngine.LockedMob = nil
-      FarmEngine.LockedOverheadPos = nil
-      FarmEngine.LastMobAnchorPos = nil
-
-      local waitBase = FarmEngine.WaitAnchorCFrame
+      local anchor = HubFarm.WaitSpot
         or (type(CombatController.GetSpawnAnchor) == "function" and CombatController.GetSpawnAnchor(plan.MobName))
         or (ScriptStorage.MobRegions and ScriptStorage.MobRegions[plan.MobName] and ScriptStorage.MobRegions[plan.MobName][1])
         or plan.NpcCFrame
 
-      if waitBase then
-        local baseCf = (typeof(waitBase) == "CFrame" and waitBase) or CFrame.new(waitBase)
-        FarmEngine.WaitAnchorCFrame = baseCf
-        local waitCf = baseCf * CFrame.new(0, math.max(OVERHEAD_OFFSET_STUDS + 8, 16), 0)
-        local distWait = (hrp.Position - waitCf.Position).Magnitude
-
-        if distWait > 14 then
-          SetTask("MainTask", "Waiting Mob Respawn (" .. plan.MobName .. ") • Moving to Spawn")
-          TweenController.Create(waitCf)
+      if anchor then
+        local baseCf = (typeof(anchor) == "CFrame" and anchor) or CFrame.new(anchor)
+        HubFarm.WaitSpot = baseCf
+        local waitCf = baseCf * CFrame.new(0, 15, 0)
+        if (hrp.Position - waitCf.Position).Magnitude > 14 then
+          SetTask("MainTask", "Chờ hồi sinh • Tới bãi " .. plan.MobName)
+          fastTweenTo(waitCf, hrp)
         else
           TweenController.Playing = false
           TweenController.Hovering = true
           TweenController.HoverCFrame = waitCf
           hrp.AssemblyLinearVelocity = Vector3.zero
-          hrp.AssemblyAngularVelocity = Vector3.zero
-          SetTask("MainTask", "Waiting Mob Respawn • " .. plan.MobName)
+          SetTask("MainTask", "Đang chờ hồi sinh • " .. plan.MobName)
         end
-      else
-        SetTask("MainTask", "Waiting Mob Respawn • " .. plan.MobName)
       end
       return
     end
 
-    FarmEngine.State = "ENGAGE_LOCK_8_STUDS"
-    FarmEngine.WaitAnchorCFrame = CFrame.new(mobRoot.Position)
-
-    local inLockedSpot = lockOverheadPosition(hrp, mobRoot)
-    gatherNearbyMobs(plan.MobName, mobRoot.CFrame)
-    equipBestCombatTool()
-
-    if inLockedSpot then
-      SetTask("MainTask", "Locking ~8 Studs Overhead • " .. plan.MobName .. " (" .. plan.QuestTitle .. ")")
-    else
-      SetTask("MainTask", "Moving Overhead ~8 Studs • " .. plan.MobName .. " (" .. plan.QuestTitle .. ")")
-    end
+    HubFarm.WaitSpot = CFrame.new(mobRoot.Position)
+    local locked7 = lock7StudsOverhead(hrp, mobRoot)
+    gatherMatchingMobs(plan.MobName, mob, mobRoot.Position)
+    equipMeleeFromBackpack()
+    SetTask("MainTask", (locked7 and "Đánh + Gom (7 stud) • " or "Áp sát 7 stud • ") .. plan.MobName)
   end
 
-  genv2.__KsHubFullFarmEngineThread = task.spawn(function()
+  if genv2.__KsHubMasterFarmThread then
+    pcall(task.cancel, genv2.__KsHubMasterFarmThread)
+  end
+  genv2.__KsHubMasterFarmThread = task.spawn(function()
     while (genv2.__KsHubRunId == currentRunId) and not _G.Stop do
-      if FarmEngine.Enabled then
-        local ok, err = pcall(stepFarmEngine)
-        if not ok and type(Report) == "function" then
-          Report("[FullFarmEngine Error] " .. tostring(err))
-        end
+      local ok, err = pcall(stepFarm)
+      if not ok and type(Report) == "function" then
+        Report("[MasterFarm] " .. tostring(err))
       end
       task.wait(0.1)
     end
